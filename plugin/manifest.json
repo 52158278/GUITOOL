@@ -1,0 +1,16 @@
+{
+  "name": "Game UI Forge",
+  "id": "game-ui-forge-dev-001",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figma"],
+  "networkAccess": {
+    "allowedDomains": ["none"],
+    "devAllowedDomains": [
+      "http://localhost:8084",
+      "http://localhost:8083"
+    ],
+    "reasoning": "Connect to the local proxy for task persistence and user-authorized AI providers, including gemini-web2api-go and 叁思Ai."
+  }
+}

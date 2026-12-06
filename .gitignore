@@ -1,0 +1,16 @@
+# 密钥只放在服务端，绝不提交
+server/.env
+
+# 运行时数据（任务文件含 base64 图片，可能几十 MB）
+server/data/
+runtime/
+
+# 日志
+*.log
+server/*.log
+
+# 依赖与系统文件
+node_modules/
+.DS_Store
+Thumbs.db
+.trae/
