@@ -1,4 +1,8 @@
 $ErrorActionPreference = 'Stop'
+try {
+  [Net.ServicePointManager]::SecurityProtocol =
+    [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Server = Join-Path $Root 'server'
@@ -41,13 +45,27 @@ if (-not (Test-Path -LiteralPath $NodeExe)) {
   Step "Downloading portable Node $NodeVersion (one-time, about 30 MB)..."
   New-Item -ItemType Directory -Force -Path $Runtime | Out-Null
   $zip = Join-Path $Runtime "node-$NodeVersion.zip"
-  try {
-    Invoke-WebRequest -Uri "https://nodejs.org/dist/$NodeVersion/node-$NodeVersion-win-x64.zip" -OutFile $zip -UseBasicParsing
-    Expand-Archive -LiteralPath $zip -DestinationPath $Runtime -Force
-    Remove-Item -LiteralPath $zip -Force
-  } catch {
-    Fail "Could not download Node. Install Node.js 18+ or put node.exe at runtime\node-$NodeVersion-win-x64\node.exe. Details: $($_.Exception.Message)"
+  $urls = @(
+    "https://npmmirror.com/mirrors/node/$NodeVersion/node-$NodeVersion-win-x64.zip",
+    "https://nodejs.org/dist/$NodeVersion/node-$NodeVersion-win-x64.zip"
+  )
+  $downloaded = $false
+  $lastError = ''
+  foreach ($url in $urls) {
+    try {
+      Write-Host "    $url"
+      Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+      $downloaded = $true
+      break
+    } catch {
+      $lastError = $_.Exception.Message
+    }
   }
+  if (-not $downloaded) {
+    Fail "Could not download Node. Install Node.js 18+ or put node.exe at runtime\node-$NodeVersion-win-x64\node.exe. Details: $lastError"
+  }
+  Expand-Archive -LiteralPath $zip -DestinationPath $Runtime -Force
+  Remove-Item -LiteralPath $zip -Force
   if (-not (Test-Path -LiteralPath $NodeExe)) { Fail "Node runtime not found after extraction: $NodeExe" }
   Step "Portable Node ready"
 }
