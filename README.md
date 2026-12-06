@@ -86,6 +86,8 @@ Figma 插件 (plugin/ui.html + plugin/code.js)
 - **端口被占用**：先运行 `server/停止后端.bat`，或关闭旧的 `cors-proxy` / `gemini-web2api-go` 窗口。
 - **插件改了没生效**：Figma 里重新运行开发插件（不是只关面板）。
 - **想看完整日志**：直接打开 `server/data/guf.log`。
+- **Windows 拦截 `gemini-web2api-go.exe`**：右键文件 → 属性 → 勾选“解除锁定”，或在安全软件里允许；它只监听 127.0.0.1。
+- **首次下载 Node 失败**：脚本会先试 npmmirror，再试 nodejs.org；仍失败就手动安装 Node.js 18+，脚本会自动使用系统 Node。
 
 ## 开发
 
