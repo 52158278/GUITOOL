@@ -230,6 +230,239 @@ function serializeNode(node, rootX, rootY, depth, budget) {
   return item;
 }
 
+// 向上找最近的带项目标记的祖先（用户常常选中子图层而不是 Frame 本身）。
+function findProjectOwner(node) {
+  let current = node;
+  let depth = 0;
+  while (current && depth < 10) {
+    try {
+      const id = current.getPluginData && current.getPluginData('guf:projectId');
+      if (id) {
+        return { id, name: current.getPluginData('guf:projectName') || '' };
+      }
+    } catch (e) {
+      // 忽略不支持 pluginData 的节点
+    }
+    current = current.parent;
+    depth++;
+  }
+  return { id: '', name: '' };
+}
+
+// 项目标记：写在 Frame 的 pluginData 上，同一个文件内复制 Frame 会一起带过去。
+function stampProject(node, msg) {
+  if (!node || !msg || !msg.projectId) return;
+  try {
+    node.setPluginData('guf:projectId', String(msg.projectId));
+    node.setPluginData('guf:projectName', String(msg.projectName || ''));
+  } catch (e) {
+    // 只读节点忽略
+  }
+}
+
+// ============ 第 6 步：增量交互状态回填 ============
+// 目标：clone 基线 Frame，只隐藏/替换增量区域内的旧节点，其余层级、AutoLayout、组件实例原样保留。
+function incrementLocalPos(node, root) {
+  return {
+    x: node.absoluteTransform[0][2] - root.absoluteTransform[0][2],
+    y: node.absoluteTransform[1][2] - root.absoluteTransform[1][2],
+    width: node.width,
+    height: node.height
+  };
+}
+
+function hideNodesInIncrementRegion(root, region) {
+  const x0 = region.x, y0 = region.y;
+  const x1 = region.x + region.w, y1 = region.y + region.h;
+  let hidden = 0;
+  const walk = (parent) => {
+    for (const child of parent.children || []) {
+      if (child.name === '背景') continue;
+      const pos = incrementLocalPos(child, root);
+      const ix0 = Math.max(x0, pos.x), iy0 = Math.max(y0, pos.y);
+      const ix1 = Math.min(x1, pos.x + pos.width), iy1 = Math.min(y1, pos.y + pos.height);
+      const inter = Math.max(0, ix1 - ix0) * Math.max(0, iy1 - iy0);
+      const area = Math.max(1, pos.width * pos.height);
+      if (inter / area >= 0.5) {
+        child.visible = false;
+        hidden++;
+      } else if ('children' in child) {
+        walk(child);
+      }
+    }
+  };
+  walk(root);
+  return hidden;
+}
+
+const INCREMENT_NO_LABEL_KINDS = new Set([
+  'bg', 'plate', 'frame', 'title', 'ornament', 'slot', 'badge', 'input', 'icon', 'track', 'barfill'
+]);
+
+async function createIncrementLabel(patch, item, region) {
+  if (INCREMENT_NO_LABEL_KINDS.has(patch.kind)) return null;
+  const isOption = patch.kind === 'radio' || patch.kind === 'tabs';
+  const label = isOption ? item.name : patch.label;
+  if (!label) return null;
+  try {
+    const font = await loadEditableFont(null);
+    const text = figma.createText();
+    text.fontName = font;
+    text.textAutoResize = 'WIDTH_AND_HEIGHT';
+    text.characters = String(label).slice(0, 40);
+    let fontSize = Math.max(10, Math.min(28, Math.round(item.rect.h * 0.36)));
+    text.fontSize = fontSize;
+    const maxWidth = Math.max(24, item.rect.w * 0.9);
+    while (fontSize > 10 && text.width > maxWidth) {
+      fontSize -= 1;
+      text.fontSize = fontSize;
+    }
+    text.fills = [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }];
+    return text;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function applyIncrementPatches(msg) {
+  const base = figma.getNodeById(msg.baseNodeId);
+  if (!base) throw new Error('基线 Frame 不存在，请重新扫描');
+  if (base.getPluginData && base.getPluginData('guf:incrementOf')) {
+    throw new Error('基线是插件回填产物，请重新选中原始 Frame 扫描');
+  }
+  const created = [];
+  let nodes = 0;
+  let hiddenNodes = 0;
+  // 重复回填：删掉同一基线的旧结果（含旧版本散落在父级/页面顶层的副本）
+  let removed = 0;
+  const cleanupParents = [figma.currentPage];
+  if (base.parent && base.parent !== figma.currentPage) cleanupParents.push(base.parent);
+  const seen = new Set();
+  for (const cleanupParent of cleanupParents) {
+    for (const child of (cleanupParent.children || []).slice()) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      try {
+        const stamp = child.getPluginData ? child.getPluginData('guf:incrementOf') : '';
+        const projectStamp = child.getPluginData ? child.getPluginData('guf:projectId') : '';
+        const legacy = !stamp && msg.projectId && projectStamp === msg.projectId
+          && typeof child.name === 'string' && child.name.indexOf(' · 增量') >= 0;
+        if (stamp === base.id || legacy) {
+          child.remove();
+          removed++;
+        }
+      } catch (e) {
+        // 忽略无法删除的节点
+      }
+    }
+  }
+  // 回填前校验素材，避免空图（0×0 画布）导致 createImage 报 Image type is unsupported
+  for (const patch of msg.patches || []) {
+    for (const [stateName, asset] of Object.entries(patch.assets || {})) {
+      if (!asset || !asset.base64 || asset.base64.length < 50) {
+        throw new Error(`「${patch.label || patch.kind}」的「${stateName}」状态图是空图，请重新点一次生成`);
+      }
+    }
+  }
+  // 只回填 1 帧：状态图叠在控件的同一位置，默认态可见、其余隐藏，由设计师自行切换。
+  // 单选/页签的选项本身并排摆放，因此每个选项只放默认态，不再额外叠状态图。
+  const hasAnyAsset = (msg.patches || []).some(patch => Object.keys(patch.assets || {}).length);
+  if (!hasAnyAsset) throw new Error('没有可回填的状态图，请先生成');
+
+  const baseBox = base.absoluteBoundingBox || { x: base.x, y: base.y, width: base.width, height: base.height };
+  const copy = base.clone();
+  copy.name = (msg.baseName || base.name) + ' · 增量结果';
+  const parent = base.parent || figma.currentPage;
+  parent.appendChild(copy);
+  // AutoLayout 会强制把子节点按流排列，忽略手动设置的 x/y → 必须先解绑
+  if (typeof copy.detachAutoLayout === 'function') {
+    try { copy.detachAutoLayout(); } catch (e) { /* 忽略 */ }
+  }
+  copy.x = baseBox.x + baseBox.width + 80;
+  copy.y = baseBox.y;
+  stampProject(copy, msg);
+  copy.setPluginData('guf:incrementOf', base.id);
+
+  for (const patch of msg.patches || []) {
+    const assets = patch.assets || {};
+    const stateNames = (patch.states || []).filter(name => assets[name]);
+    if (!stateNames.length) continue;
+    const region = patch.region;
+    hiddenNodes += hideNodesInIncrementRegion(copy, region);
+    const container = figma.createFrame();
+    container.name = '增量 ' + (patch.label || patch.kind);
+    container.resize(Math.max(1, Math.round(region.w)), Math.max(1, Math.round(region.h)));
+    container.fills = [];
+    container.clipsContent = false;
+    copy.appendChild(container);
+    container.x = region.x;
+    container.y = region.y;
+    const defaultState = assets[patch.defaultState] ? patch.defaultState : stateNames[0];
+    const isOptionGroup = patch.kind === 'radio' || patch.kind === 'tabs';
+    const items = patch.items || [];
+    if (isOptionGroup) {
+      // 每个选项只放默认态；选中态由设计师自行做组件变体/替换
+      for (const item of items) {
+        const asset = assets[defaultState];
+        if (!asset) continue;
+        const imageNode = createImageNode(asset.base64, '默认', 0, 0, item.rect.w, item.rect.h);
+        container.appendChild(imageNode);
+        imageNode.x = item.rect.x - region.x;
+        imageNode.y = item.rect.y - region.y;
+        nodes++;
+        const label = await createIncrementLabel(patch, item, region);
+        if (label) {
+          container.appendChild(label);
+          label.x = item.rect.x - region.x + (item.rect.w - label.width) / 2;
+          label.y = item.rect.y - region.y + (item.rect.h - label.height) / 2;
+          nodes++;
+        }
+      }
+      continue;
+    }
+    const item = items[0] || { name: patch.label, rect: region };
+    for (const stateName of stateNames) {
+      const imageNode = createImageNode(
+        assets[stateName].base64, stateName, 0, 0, item.rect.w, item.rect.h
+      );
+      container.appendChild(imageNode);
+      imageNode.x = item.rect.x - region.x;
+      imageNode.y = item.rect.y - region.y;
+      imageNode.visible = stateName === defaultState;
+      nodes++;
+    }
+    const label = await createIncrementLabel(patch, item, region);
+    if (label) {
+      container.appendChild(label);
+      if (patch.kind === 'toggle') {
+        label.x = item.rect.x - region.x + item.rect.w + 8;
+        label.y = item.rect.y - region.y + (item.rect.h - label.height) / 2;
+      } else {
+        label.x = item.rect.x - region.x + (item.rect.w - label.width) / 2;
+        label.y = item.rect.y - region.y + (item.rect.h - label.height) / 2;
+      }
+      nodes++;
+    }
+  }
+  created.push({ id: copy.id, name: copy.name });
+  figma.currentPage.selection = [copy];
+  // 自动把回填结果居中到当前 viewport，确保不会跑到画布外面找不到
+  try {
+    const vp = figma.viewport;
+    const cw = copy.width || (copy.absoluteBoundingBox ? copy.absoluteBoundingBox.width : 0);
+    const ch = copy.height || (copy.absoluteBoundingBox ? copy.absoluteBoundingBox.height : 0);
+    if (cw > 0 && ch > 0 && vp && vp.scrollBounds) {
+      copy.x = Math.round(vp.scrollBounds.x + vp.scrollBounds.width / 2 - cw / 2);
+      copy.y = Math.round(vp.scrollBounds.y + vp.scrollBounds.height / 2 - ch / 2);
+    }
+  } catch (e) { /* 忽略 viewport 异常 */ }
+  return {
+    frames: 1, nodes, hiddenNodes, removed,
+    names: created.map(entry => entry.name),
+    resultFrameId: copy.id, resultFrameName: copy.name
+  };
+}
+
 figma.ui.onmessage = async (msg) => {
   try {
     switch (msg.type) {
@@ -240,10 +473,17 @@ figma.ui.onmessage = async (msg) => {
           figma.ui.postMessage({ type: 'selection', ok: false, error: '请先在画布中选中一个可导出的节点（如交互图 Frame）' });
           return;
         }
+        const projectOwner = findProjectOwner(node);
         figma.ui.postMessage({
           type: 'selection',
           ok: true,
-          node: { id: node.id, name: node.name, width: node.width, height: node.height, x: node.x, y: node.y }
+          node: {
+            id: node.id, name: node.name, width: node.width, height: node.height, x: node.x, y: node.y,
+            absX: node.absoluteTransform[0][2], absY: node.absoluteTransform[1][2],
+            projectId: projectOwner.id,
+            projectName: projectOwner.name,
+            incrementOf: (node.getPluginData && node.getPluginData('guf:incrementOf')) || ''
+          }
         });
         break;
       }
@@ -350,6 +590,7 @@ figma.ui.onmessage = async (msg) => {
           frame.appendChild(node);
           placed++;
         }
+        stampProject(frame, msg);
         figma.viewport.scrollAndZoomIntoView([frame]);
         figma.ui.postMessage({ type: 'restored', ok: true, id: frame.id, name: frame.name, placed });
         break;
@@ -458,6 +699,7 @@ figma.ui.onmessage = async (msg) => {
           }
         }
 
+        stampProject(frame, msg);
         figma.viewport.scrollAndZoomIntoView([frame]);
         figma.ui.postMessage({
           type: 'restored-editable',
@@ -569,6 +811,13 @@ figma.ui.onmessage = async (msg) => {
         };
         walk(frame);
         figma.ui.postMessage({ type: 'replaced', ok: true, id: frame.id, name: frame.name, replaced });
+        break;
+      }
+
+      // 第 6 步：增量补丁回填到基线副本（每个状态一个 Frame）
+      case 'apply-increment': {
+        const result = await applyIncrementPatches(msg);
+        figma.ui.postMessage({ type: 'increment-applied', ok: true, ...result });
         break;
       }
 

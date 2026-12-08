@@ -22,6 +22,8 @@
   .steps span.done { background: #2d4a2d; color: #9fd69f; }
   .panel { display: none; }
   .panel.active { display: block; }
+  #mode-tabs button { flex: 1; }
+  #mode-tabs button.active { background: #0d99ff; border-color: #0d99ff; color: #fff; }
   .preview { max-width: 100%; border: 1px solid #444; border-radius: 4px; margin-top: 8px; display: block; }
   .log { margin-top: 12px; background: #161616; border: 1px solid #333; border-radius: 4px;
          padding: 8px; height: 90px; overflow-y: auto; font-size: 11px; color: #999; }
@@ -136,9 +138,25 @@
     <label>本地 Gemini Key（叁思Ai 无需在插件填写密钥）</label>
     <input id="cfg-key" type="password" placeholder="sk-gemini-...">
     <div class="muted">叁思Ai：对话固定 strategy=cost_first；生图固定 X-Schedule-Strategy=cost_first。密钥仅保存在 server/.env。</div>
+    <label>分层部件内缩（%）</label>
+    <input id="cfg-split-inset" placeholder="4">
+    <div class="muted">发光框偏大时调大，0 表示不内缩。</div>
     <div class="row"><button id="btn-save-settings">保存</button>
     <button id="btn-test-conn" class="ghost">测试连接</button></div>
     <div class="muted" id="conn-result"></div>
+  </div>
+
+  <div class="row" id="project-bar" style="margin-bottom:4px">
+    <select id="project-select" style="flex:1"></select>
+    <button id="btn-project-new" class="ghost">新建</button>
+    <button id="btn-project-rename" class="ghost">改名</button>
+    <button id="btn-project-continue" class="ghost">选中续做</button>
+    <button id="btn-project-close" class="ghost">关闭</button>
+  </div>
+  <div class="muted" id="project-info" style="margin-bottom:4px">未打开项目</div>
+  <div class="row" id="mode-tabs" style="margin-bottom:4px">
+    <button data-mode="flow" class="ghost active">生成流程</button>
+    <button data-mode="incremental" class="ghost">增量状态</button>
   </div>
 
   <div class="steps" id="steps">
@@ -333,6 +351,58 @@
     <div class="muted">「可编辑还原」另建一个独立 Frame：按第 1 步保存的原生结构重建父子层级、相对坐标与尺寸；原生有 layoutMode/gap/padding 的区域生成 AutoLayout；按名称/语义/几何位置把部件贴回对应节点，重复部件生成单状态组件并复用实例。旧稿不被覆盖。</div>
   </div>
 
+  <!-- 第 6 步：增量交互状态（在已有成品上只生成新增/变更的控件） -->
+  <div class="panel" id="panel-6">
+    <div class="row">
+      <button id="btn-inc-scan">1. 扫描基线（读命名规范）</button>
+      <button id="btn-inc-clear" class="ghost" disabled>清除</button>
+    </div>
+    <div class="muted" id="inc-base-info">先选中基线 Frame（建议用「可编辑还原」生成的 Frame），再点扫描。</div>
+    <canvas id="inc-canvas" style="display:none;width:100%;border:1px solid #3a3a3a;border-radius:4px;cursor:crosshair;margin:6px 0"></canvas>
+    <div class="muted">在上面拖一个框 = 手动加一处区域（新增元素没有现成节点时用）。</div>
+    <div class="muted">
+      <b>怎么标：</b>① 选中整屏 Frame 当基线 → ② 开关图层改名 <b>@toggle:提示文字</b> →
+      ③ 三个按钮放进同一个父级，父级改名 <b>@radio:锻造</b>，三个子层改成选项文字 → ④ 点扫描，逐条确认后生成。
+    </div>
+    <div class="muted">
+      不想改图层名也行：在下面预览图上直接拖框圈住控件，再在卡片里选类型、填选项。
+      单选组会按选项数量自动横向均分这个框；<b>@tabs</b> 同理，<b>@check</b> 是复选，<b>@btn</b> 是单个按钮态。
+    </div>
+    <div class="muted">
+      <b>静态部件（单状态、自动跳过文字）：</b>
+      <b>@bg</b> 背景 · <b>@plate</b> 底板 · <b>@frame</b> 边框 · <b>@title</b> 标题栏 ·
+      <b>@ornament</b> 装饰 · <b>@slot</b> 物品格 · <b>@badge</b> 徽章 · <b>@input</b> 输入框 ·
+      <b>@icon</b> 图标 · <b>@track</b> 空轨道 · <b>@barfill</b> 填充条。
+      背景/底板/边框/标题会满铺整格，边框与徽章中间保持透明。
+    </div>
+    <div class="row" style="margin-top:4px">
+      <button id="btn-inc-style" class="ghost" style="flex:1">风格参考：未选择（会用基线灰块）</button>
+      <button id="btn-inc-style-clear" class="ghost" disabled>×</button>
+    </div>
+    <input id="inc-style-file" type="file" accept="image/*" style="display:none">
+    <div class="muted">生图配色/材质/装饰以这张为准；不选则只参照基线（灰块会被照抄）。</div>
+    <div class="row">
+      <button id="btn-inc-control" class="ghost" style="flex:1">控件参考（可选）：未选择</button>
+      <button id="btn-inc-control-clear" class="ghost" disabled>×</button>
+    </div>
+    <input id="inc-control-file" type="file" accept="image/*" style="display:none">
+    <div class="muted">从你的设计里裁一张同类按钮/开关，形状和结构会严格照它，而不是让模型自由发挥。</div>
+    <div class="row">
+      <button id="btn-inc-control-pick" class="ghost">用当前选中图层作控件参考</button>
+    </div>
+    <div class="row">
+      <button id="btn-inc-add" class="ghost" disabled>2. 把当前选中节点加为一处</button>
+    </div>
+    <div id="inc-list"></div>
+    <div class="row">
+      <button id="btn-inc-generate" disabled>3. 生成状态图集（绿/洋红双色）</button>
+      <button id="btn-inc-stop" class="ghost" style="margin-left:8px" disabled>⏹ 停止</button>
+    </div>
+    <div class="muted" id="inc-result"></div>
+    <div class="row"><button id="btn-inc-apply" disabled>4. 回填到基线副本（每个状态一个 Frame）</button></div>
+    <div class="muted">回填会 clone 基线 Frame，只隐藏并替换增量区域内的旧节点，其余图层、AutoLayout、组件实例原样保留；文字用原生文本节点。</div>
+  </div>
+
   <div class="log" id="log"></div>
   <div class="muted">日志同时写入 server/data/guf.log（8084 代理）；面板窗口太小看不清时，直接看这个文件。</div>
 
@@ -374,6 +444,7 @@ window.onmessage = (e) => {
                 'reference-image': 'export-reference',
                 restored: 'restore-ui', 'restored-editable': 'restore-ui-editable',
                 recovered: 'recover-frame', replaced: 'replace-ui',
+                'increment-applied': 'apply-increment',
                 'storage-value': 'storage-get', 'storage-set': 'storage-set' };
   const key = map[msg.type];
   const queue = key && pending[key];
@@ -392,7 +463,8 @@ const DEFAULT_MATTE_MODEL = 'gemini-nano-banana-2.1-image';
 const DEFAULT_ANALYZE_MODEL = 'gemini-4-hydrogen';
 const settings = {
   provider: 'sansi', base: LOCAL_PROXY_BASE, key: '',
-  imageModel: DEFAULT_IMAGE_MODEL, matteModel: DEFAULT_MATTE_MODEL, analyzeModel: DEFAULT_ANALYZE_MODEL
+  imageModel: DEFAULT_IMAGE_MODEL, matteModel: DEFAULT_MATTE_MODEL, analyzeModel: DEFAULT_ANALYZE_MODEL,
+  splitInset: 4
 };
 async function loadSettings() {
   try {
@@ -404,6 +476,9 @@ async function loadSettings() {
       if (res.value.imageModel) settings.imageModel = res.value.imageModel;
       if (res.value.matteModel) settings.matteModel = res.value.matteModel;
       if (res.value.analyzeModel) settings.analyzeModel = res.value.analyzeModel;
+      if (res.value.splitInset !== undefined && res.value.splitInset !== null) {
+        settings.splitInset = res.value.splitInset;
+      }
     }
   } catch (e) { /* 首次运行没有保存过设置，忽略 */ }
 }
@@ -414,6 +489,9 @@ async function saveSettings() {
   settings.analyzeModel = $('cfg-analyze-model').value.trim() || DEFAULT_ANALYZE_MODEL;
   settings.base = $('cfg-base').value.trim().replace(/\/$/, '') || LOCAL_PROXY_BASE;
   settings.key = $('cfg-key').value.trim();
+  const insetRaw = $('cfg-split-inset').value.trim();
+  const insetValue = insetRaw === '' ? 4 : Number(insetRaw);
+  settings.splitInset = Number.isFinite(insetValue) ? clamp(insetValue, 0, 15) : 4;
   await callPlugin('storage-set', { key: 'guf-settings', value: settings });
 }
 
@@ -641,15 +719,40 @@ function log(text, cls) {
   $('log').scrollTop = $('log').scrollHeight;
   logToFile(cls === 'err' ? 'err' : (cls === 'ok' ? 'ok' : 'info'), text);
 }
+let currentMode = 'flow'; // flow=生成流程；incremental=增量状态（独立工具）
+
 function goStep(n) {
+  if (n > 5) n = 5; // 增量状态已独立，不再占用流程步骤
+  currentStep = n;
+  saveTaskState();
+  if (currentMode === 'incremental') return; // 增量模式不改变可见面板
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   $('panel-' + n).classList.add('active');
   document.querySelectorAll('#steps span').forEach(s => {
     const sn = +s.dataset.step;
     s.className = sn === n ? 'active' : (sn < n ? 'done' : '');
   });
-  currentStep = n;
-  saveTaskState();
+}
+
+// 顶层模式切换：生成流程 / 增量状态
+function setMode(mode) {
+  currentMode = mode === 'incremental' ? 'incremental' : 'flow';
+  const isIncremental = currentMode === 'incremental';
+  $('steps').style.display = isIncremental ? 'none' : '';
+  document.querySelectorAll('#mode-tabs button').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.mode === currentMode);
+  });
+  document.querySelectorAll('.panel').forEach(panel => panel.classList.remove('active'));
+  if (isIncremental) {
+    $('panel-6').classList.add('active');
+    renderIncrementPanel();
+    return;
+  }
+  $('panel-' + currentStep).classList.add('active');
+  document.querySelectorAll('#steps span').forEach(span => {
+    const step = +span.dataset.step;
+    span.className = step === currentStep ? 'active' : (step < currentStep ? 'done' : '');
+  });
 }
 const state = {
   selection: null, wireBase64: null, origin: null, conceptBase64: null, analysis: null,
@@ -658,6 +761,9 @@ const state = {
   restoredFrameId: null, // 上次还原/生成的「UI 还原」Frame id，用于一键同步替换
   cleanedBackup: {},     // name → 清理前 base64，撤销清理框体用
   layerSplits: [],       // S2 拆分预览：{component, baseName, overlayName, overlayBase64, diff...}
+  // 第 6 步：增量交互状态。patch={id,kind,label,region,items,states,options,assets,...}
+  incremental: { baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0, baseBase64: null, origin: null, states: [], patches: [], styleBase64: null, styleName: '', controlRefBase64: null, controlRefName: '' },
+  project: { id: '', name: '' }, // 当前项目；空 id 时退回旧单文件
   loadedFromSlim: false, // 是否从轻量备份恢复；为 true 时不得覆盖完整任务文件
   slimWarned: false
 };
@@ -671,7 +777,8 @@ let remoteTaskStore = null;
 
 // clientStorage 只有 5MB，图片一多就超配额；任务（含 base64 图片）改存本地文件。
 async function loadTaskRemote() {
-  const resp = await fetch(API.base + TASK_API_PATH, { cache: 'no-store' });
+  const suffix = state.project && state.project.id ? '?project=' + encodeURIComponent(state.project.id) : '';
+  const resp = await fetch(API.base + TASK_API_PATH + suffix, { cache: 'no-store' });
   if (!resp.ok) throw new Error('HTTP ' + resp.status);
   const text = (await resp.text()).trim();
   if (!text || text === 'null') return null;
@@ -682,7 +789,8 @@ async function saveTaskRemote(task) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30000);
   try {
-    const resp = await fetch(API.base + TASK_API_PATH, {
+    const suffix = state.project && state.project.id ? '?project=' + encodeURIComponent(state.project.id) : '';
+    const resp = await fetch(API.base + TASK_API_PATH + suffix, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(task),
@@ -701,9 +809,211 @@ function slimTask(task) {
     origin: task.origin, style: task.style, analysis: task.analysis, analysisRaw: task.analysisRaw,
     selectionSpec: task.selectionSpec, conceptPrompt: task.conceptPrompt,
     conceptBase64: null, wireBase64: null, references: [], styleReferences: [], sprite: null, assets: [],
-    maskBase64: null, backgroundBase64: null
+    maskBase64: null, backgroundBase64: null, incremental: null
   };
 }
+
+// ============ 项目管理：多项目任务文件 + 选中 Frame 续做 ============
+const PROJECT_STORAGE_KEY = 'guf-project-id';
+let projectList = [];
+
+async function fetchProjects() {
+  const resp = await fetch(API.base + '/guf/projects', { cache: 'no-store' });
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  const data = await resp.json();
+  return Array.isArray(data.projects) ? data.projects : [];
+}
+
+async function saveProjectMeta(name, id) {
+  const resp = await fetch(API.base + '/guf/projects', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(id ? { id, name } : { name })
+  });
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  const data = await resp.json();
+  if (!data.ok || !data.project) throw new Error(data.error || '保存项目失败');
+  return data.project;
+}
+
+async function deleteProjectRemote(id) {
+  const resp = await fetch(API.base + '/guf/projects?id=' + encodeURIComponent(id), { method: 'DELETE' });
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+}
+
+function renderProjectBar() {
+  const select = $('project-select');
+  select.innerHTML = projectList.length
+    ? projectList.map(project =>
+        `<option value="${incEsc(project.id)}"${project.id === state.project.id ? ' selected' : ''}>${incEsc(project.name)}</option>`).join('')
+    : '<option value="">未打开项目</option>';
+  $('project-info').textContent = state.project.id
+    ? `当前项目：${state.project.name}`
+    : '未打开项目（新建项目，或选中带项目标记的 Frame 点「选中续做」）';
+  $('btn-project-rename').disabled = !state.project.id;
+  $('btn-project-close').disabled = !state.project.id;
+}
+
+async function flushTaskSave() {
+  if (taskSaveTimer) {
+    clearTimeout(taskSaveTimer);
+    taskSaveTimer = null;
+  }
+  saveTaskState(true);
+  try {
+    await taskSaveQueue;
+  } catch (e) {
+    // saveTaskState 内部已记录日志
+  }
+}
+
+async function resetWorkspace() {
+  Object.assign(state, {
+    selection: null, wireBase64: null, origin: null, conceptBase64: null, analysis: null,
+    selectionSpec: null, conceptPrompt: '', styleReferences: [], analysisRaw: '',
+    references: [], sprite: null, assets: [], maskBase64: null, backgroundBase64: null,
+    restoredFrameId: null, cleanedBackup: {}, layerSplits: [],
+    incremental: {
+      baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0,
+      baseBase64: null, origin: null, states: [], patches: [],
+      styleBase64: null, styleName: '', controlRefBase64: null, controlRefName: ''
+    },
+    loadedFromSlim: false, slimWarned: false
+  });
+  selectedComponent = -1;
+  incrementPreviewImage = null;
+  incrementPreviewFor = '';
+  $('sel-info').textContent = '未读取';
+  $('structure-info').textContent = '尚未读取 Figma 原生结构';
+  $('wire-caption').textContent = '';
+  $('wire-preview').style.display = 'none';
+  $('wire-preview').removeAttribute('src');
+  $('concept-preview').style.display = 'none';
+  $('concept-preview').removeAttribute('src');
+  $('concept-actions').style.display = 'none';
+  $('background-preview').style.display = 'none';
+  $('background-preview').removeAttribute('src');
+  $('import-json').value = '';
+  $('concept-prompt').value = '';
+  $('style-input').value = '';
+  $('restore-summary').textContent = '尚未生成纯净背景';
+  $('restore-result').textContent = '';
+  $('editable-result').textContent = '';
+  $('split-list').innerHTML = '';
+  $('inc-result').textContent = '';
+  $('btn-export').disabled = true;
+  $('btn-concept').disabled = true;
+  $('btn-ai-prompt').disabled = true;
+  try { updateAnalysisPanel(); } catch (e) { /* 忽略未初始化的工作区 */ }
+  try { renderStyleReferences(); } catch (e) { /* 忽略 */ }
+  try { prepareAnalysisCanvas(); } catch (e) { /* 忽略 */ }
+  try { prepareSpriteWorkspace(); } catch (e) { /* 忽略 */ }
+  try { prepareBackgroundWorkspace(); } catch (e) { /* 忽略 */ }
+  try { prepareImportWorkspace(); } catch (e) { /* 忽略 */ }
+  try { renderIncrementPanel(); } catch (e) { /* 忽略 */ }
+  goStep(1);
+}
+
+async function openProject(project, options = {}) {
+  if (!project || (!options.force && project.id === state.project.id)) return;
+  if (state.project.id) await flushTaskSave();
+  state.project = { id: project.id, name: project.name };
+  try {
+    await callPlugin('storage-set', { key: PROJECT_STORAGE_KEY, value: project.id });
+  } catch (e) { /* 存储失败不影响本次会话 */ }
+  await resetWorkspace();
+  await restoreTaskState();
+  renderProjectBar();
+  log(`已打开项目：${project.name}`, 'ok');
+}
+
+async function closeProject() {
+  if (!state.project.id) return;
+  if (!confirm('关闭当前项目？任务已保存，之后可在下拉里重新打开。')) return;
+  await flushTaskSave();
+  state.project = { id: '', name: '' };
+  try {
+    await callPlugin('storage-set', { key: PROJECT_STORAGE_KEY, value: '' });
+  } catch (e) { /* 忽略 */ }
+  await resetWorkspace();
+  renderProjectBar();
+  log('项目已关闭', 'ok');
+}
+
+async function continueFromSelection() {
+  const selection = await callPlugin('get-selection');
+  const node = selection && selection.node;
+  if (!node) throw new Error('先在画布选中一个 Frame');
+  if (!node.projectId) {
+    throw new Error('这个 Frame 没有项目标记（跨文件复制会丢失标记），请在下拉里手动选项目');
+  }
+  let projects = projectList.length ? projectList : await fetchProjects();
+  let project = projects.find(entry => entry.id === node.projectId);
+  if (!project) {
+    projects = await fetchProjects();
+    projectList = projects;
+    project = projects.find(entry => entry.id === node.projectId);
+  }
+  if (!project) throw new Error('项目文件不存在（可能已删除）：' + node.projectId);
+  await openProject(project);
+}
+
+async function initProjects() {
+  try {
+    const stored = await callPlugin('storage-get', { key: PROJECT_STORAGE_KEY });
+    let projects = await fetchProjects();
+    if (!projects.length) {
+      const created = await saveProjectMeta('默认项目');
+      projects = [created];
+    }
+    projectList = projects;
+    const project = projects.find(entry => entry.id === stored.value) || projects[0];
+    state.project = { id: project.id, name: project.name };
+    await callPlugin('storage-set', { key: PROJECT_STORAGE_KEY, value: project.id });
+    renderProjectBar();
+  } catch (e) {
+    log('项目管理不可用（请确认 cors-proxy.js 已更新并重启）：' + e.message, 'err');
+    renderProjectBar();
+  }
+}
+
+$('project-select').onchange = event => {
+  const project = projectList.find(entry => entry.id === event.target.value);
+  if (project) {
+    openProject(project).catch(e => log('切换项目失败：' + e.message, 'err'));
+  }
+};
+$('btn-project-new').onclick = async () => {
+  const name = prompt('新项目名称', '项目 ' + (projectList.length + 1));
+  if (!name) return;
+  try {
+    const project = await saveProjectMeta(name);
+    projectList.unshift(project);
+    await openProject(project);
+  } catch (e) {
+    log('新建项目失败：' + e.message, 'err');
+  }
+};
+$('btn-project-rename').onclick = async () => {
+  if (!state.project.id) return;
+  const name = prompt('项目新名称', state.project.name);
+  if (!name || name === state.project.name) return;
+  try {
+    const updated = await saveProjectMeta(name, state.project.id);
+    projectList = projectList.map(entry => entry.id === updated.id ? updated : entry);
+    state.project.name = updated.name;
+    renderProjectBar();
+    saveTaskState();
+  } catch (e) {
+    log('改名失败：' + e.message, 'err');
+  }
+};
+$('btn-project-continue').onclick = () => {
+  continueFromSelection().catch(e => log('继续项目失败：' + e.message, 'err'));
+};
+$('btn-project-close').onclick = () => {
+  closeProject().catch(e => log('关闭项目失败：' + e.message, 'err'));
+};
 
 function saveTaskState(immediate) {
   clearTimeout(taskSaveTimer);
@@ -728,6 +1038,7 @@ function saveTaskState(immediate) {
         backgroundBase64: state.backgroundBase64,
         restoredFrameId: state.restoredFrameId,
         layerSplits: state.layerSplits,
+        incremental: state.incremental,
         style: $('style-input').value
       };
       if (state.loadedFromSlim && !state.assets.length && !state.references.length) {
@@ -771,6 +1082,7 @@ $('btn-toggle-settings').onclick = () => {
   $('cfg-analyze-model').value = settings.analyzeModel;
   $('cfg-base').value = settings.base;
   $('cfg-key').value = settings.key;
+  $('cfg-split-inset').value = settings.splitInset;
 };
 $('btn-save-settings').onclick = async () => {
   await saveSettings();
@@ -2158,18 +2470,29 @@ function resolveAsset(name, targetBox, excludedName) {
 function resolveSplitCandidate(component) {
   if (!component.layersApproved || !component.audit || !component.audit.composite) return null;
   const layers = (component.layers || []).filter(layer => layer.enabled !== false);
-  if (layers.length !== 2) return null;
+  if (layers.length !== 2 && layers.length !== 3) return null;
   const baseLayer = layers.find(layer => layer.role === 'base' && layer.reuseOf) ||
                     layers.find(layer => layer.reuseOf);
-  const overlayLayer = layers.find(layer => layer !== baseLayer);
-  if (!baseLayer || !overlayLayer) return null;
+  if (!baseLayer) return null;
+  // 覆盖层优先取 overlay/decoration，找不到就取最后一个非 base 层
+  const restLayers = layers.filter(layer => layer !== baseLayer);
+  const overlayLayer = restLayers.find(layer => layer.role === 'overlay' || layer.role === 'decoration') ||
+                       restLayers[restLayers.length - 1];
+  if (!overlayLayer) return null;
+  // 第三层：优先 role=content，没有就取中间层
+  let contentLayer = null;
+  if (layers.length === 3) {
+    contentLayer = layers.find(layer =>
+      layer !== baseLayer && layer !== overlayLayer && layer.role === 'content') ||
+      layers.filter(layer => layer !== baseLayer && layer !== overlayLayer)[0] || null;
+  }
   const composite = resolveAsset(component.name, component.box, null);
   if (!composite) return null;
   const reuseComponent = state.analysis.components.find(c => c.name === baseLayer.reuseOf);
   const baseBox = reuseComponent ? reuseComponent.box : layerBoxToCanvas(component, baseLayer);
   const donor = resolveAsset(baseLayer.reuseOf, baseBox, composite.asset.name);
   if (!donor) return null;
-  return { component, composite, donor, baseLayer, overlayLayer };
+  return { component, composite, donor, baseLayer, overlayLayer, contentLayer };
 }
 
 function getSplitCandidates() {
@@ -2178,7 +2501,7 @@ function getSplitCandidates() {
 }
 
 async function splitOneComponent(candidate) {
-  const { component, composite, donor, baseLayer, overlayLayer } = candidate;
+  const { component, composite, donor, baseLayer, overlayLayer, contentLayer } = candidate;
   const [compImg, donorImg] = await Promise.all([
     imageFromBase64(composite.asset.base64),
     imageFromBase64(donor.asset.base64)
@@ -2255,12 +2578,58 @@ async function splitOneComponent(candidate) {
     overlayData.data[i + 2] = compData[i + 2];
     overlayData.data[i + 3] = Math.round(alpha * 255);
   }
+  // 三层拆分：按内容层 box 把 residual 切成「矩形内 → 内容层」「矩形外 → 覆盖层」，硬边不羽化
+  let contentCanvas = null;
+  let contentName = null;
+  let contentBoxPixels = null;
+  if (contentLayer) {
+    const cbox = layerBoxToCanvas(component, contentLayer);
+    const boxMinX = component.box[1];
+    const boxMaxX = component.box[3];
+    const boxMinY = component.box[0];
+    const boxMaxY = component.box[2];
+    const px0 = Math.min(width - 1, Math.max(0, Math.floor(
+      (cbox[1] - boxMinX) / Math.max(1, boxMaxX - boxMinX) * width)));
+    const px1 = Math.min(width, Math.max(px0 + 1, Math.ceil(
+      (cbox[3] - boxMinX) / Math.max(1, boxMaxX - boxMinX) * width)));
+    const py0 = Math.min(height - 1, Math.max(0, Math.floor(
+      (cbox[0] - boxMinY) / Math.max(1, boxMaxY - boxMinY) * height)));
+    const py1 = Math.min(height, Math.max(py0 + 1, Math.ceil(
+      (cbox[2] - boxMinY) / Math.max(1, boxMaxY - boxMinY) * height)));
+    const contentWidth = Math.max(1, px1 - px0);
+    const contentHeight = Math.max(1, py1 - py0);
+    contentCanvas = document.createElement('canvas');
+    contentCanvas.width = contentWidth;
+    contentCanvas.height = contentHeight;
+    const contentCtx = contentCanvas.getContext('2d');
+    const contentData = contentCtx.createImageData(contentWidth, contentHeight);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        const inside = x >= px0 && x < px1 && y >= py0 && y < py1;
+        if (inside) {
+          const dst = ((y - py0) * contentWidth + (x - px0)) * 4;
+          contentData.data[dst] = overlayData.data[i];
+          contentData.data[dst + 1] = overlayData.data[i + 1];
+          contentData.data[dst + 2] = overlayData.data[i + 2];
+          contentData.data[dst + 3] = overlayData.data[i + 3];
+          // 内容层已拿走，覆盖层只保留矩形外的 residual
+          overlayData.data[i + 3] = 0;
+        }
+      }
+    }
+    contentCtx.putImageData(contentData, 0, 0);
+    contentName = contentLayer.name;
+    contentBoxPixels = { x: px0, y: py0, width: contentWidth, height: contentHeight };
+  }
+  // 内容层已从覆盖层移出，重建时补上，否则 diff 会误报
   overlayCtx.putImageData(overlayData, 0, 0);
   const recomposed = document.createElement('canvas');
   recomposed.width = width;
   recomposed.height = height;
   const recCtx = recomposed.getContext('2d');
   recCtx.drawImage(baseCanvas, 0, 0);
+  if (contentCanvas) recCtx.drawImage(contentCanvas, contentBoxPixels.x, contentBoxPixels.y);
   recCtx.drawImage(overlayCanvas, 0, 0);
   const recData = recCtx.getImageData(0, 0, width, height).data;
   let sum = 0;
@@ -2280,6 +2649,9 @@ async function splitOneComponent(candidate) {
     baseRef: baseLayer.reuseOf,
     overlayName: overlayLayer.name,
     overlayBase64: overlayCanvas.toDataURL('image/png').split(',')[1],
+    contentBase64: contentCanvas ? contentCanvas.toDataURL('image/png').split(',')[1] : null,
+    contentName,
+    contentBoxPixels,
     basePreviewBase64: splitPreviewDataUrl(baseCanvas, 240).split(',')[1],
     baseDraw: {
       x: Number(baseDrawX.toFixed(1)),
@@ -2312,7 +2684,7 @@ async function splitApprovedLayers() {
           '请重新点一次“从「UI 还原」Frame 恢复”；新版本会记录位置，再用位置匹配旧命名素材。', 'err');
     } else {
       log(`已采用 ${approved.length} 个复合部件，但没有找到能配对的部件/底框素材。` +
-          '需要恰好 2 层、底框已复用，且部件与底框透明素材都存在（3 层以上暂缓）。', 'err');
+          '需要 2~3 层、底框已复用，且部件与底框透明素材都存在。', 'err');
     }
     return;
   }
@@ -2333,7 +2705,9 @@ async function splitApprovedLayers() {
           `（IoU ${candidate.donor.iou.toFixed(2)}）`);
       }
       const risky = result.diff > 15 || result.coverage > 70;
-      log(`拆分「${component.name}」：底框复用「${result.baseName}」，提取覆盖层「${result.overlayName}」；` +
+      log(`拆分「${component.name}」：底框复用「${result.baseName}」，` +
+          (result.contentBase64 ? `内容层「${result.contentName}」，` : '') +
+          `提取覆盖层「${result.overlayName}」；` +
           `覆盖 ${result.coverage}%，重建 diff ${result.diff}%。` +
           (notes.length ? ' ' + notes.join('；') + '。' : '') +
           (result.coverage > 70 ? ' 覆盖过高，拆分意义可能不大，建议人工检查。' : ''),
@@ -2366,6 +2740,9 @@ async function rematteSplitOverlay(split) {
   const greenImage = await imageFromBase64(green);
   const magentaImage = await imageFromBase64(magenta);
   const keyed = dualKeyAtlas(greenImage, magentaImage, { cols: 1, rows: 1 });
+  if (keyed.normalized) {
+    log(`洋红版已按包围盒归一（${keyed.normalized.scaleX.toFixed(2)}× ${keyed.normalized.scaleY.toFixed(2)}×）`, 'ok');
+  }
   // 缩回原拆分画布，保证 baseDraw 的相对位置不变。
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -3333,7 +3710,8 @@ function dualKeyAtlas(greenImage, magentaImage, opts) {
     height = Math.max(1, Math.round(height * scale));
   }
   const greenData = canvasFromImage(greenImage, width, height).getContext('2d').getImageData(0, 0, width, height).data;
-  const magentaData = canvasFromImage(magentaImage, width, height).getContext('2d').getImageData(0, 0, width, height).data;
+  // 洋红版可能因模型重绘整体缩放，尺寸不一致时会按包围盒归一化后替换
+  let magentaData = canvasFromImage(magentaImage, width, height).getContext('2d').getImageData(0, 0, width, height).data;
   // 背景色只从"两版颜色被换掉"的像素里估计，部件贴边也不会把部件色误当背景
   const estimate = estimateBackgroundPair(greenData, magentaData, width, height);
   const bg = estimate.bg;
@@ -3352,9 +3730,10 @@ function dualKeyAtlas(greenImage, magentaImage, opts) {
 
   // 全局对齐：先用全分辨率包围盒给初值，再用前景轮廓做 ±3px 局部搜索，压掉 1px 级错位造成的彩色描边
   const bboxGreen = foregroundBBox(greenData, width, height, bg, 1);
-  const bboxMagenta = foregroundBBox(magentaData, width, height, bgMagenta, 1);
+  let bboxMagenta = foregroundBBox(magentaData, width, height, bgMagenta, 1);
   let offsetX = 0;
   let offsetY = 0;
+  let normalized = null;
   if (bboxGreen && bboxMagenta) {
     offsetX = bboxMagenta.xmin - bboxGreen.xmin;
     offsetY = bboxMagenta.ymin - bboxGreen.ymin;
@@ -3363,7 +3742,31 @@ function dualKeyAtlas(greenImage, magentaImage, opts) {
     const sizeDiffX = Math.abs((bboxMagenta.xmax - bboxMagenta.xmin) - (bboxGreen.xmax - bboxGreen.xmin));
     const sizeDiffY = Math.abs((bboxMagenta.ymax - bboxMagenta.ymin) - (bboxGreen.ymax - bboxGreen.ymin));
     if (sizeDiffX > width * 0.05 || sizeDiffY > height * 0.05) {
-      throw new Error('两版前景尺寸不一致，可能被模型重绘');
+      // 尺寸差超阈值时不再直接失败：先把洋红版按包围盒归一化到绿版包围盒，再做差分。
+      const scaleX = (bboxGreen.xmax - bboxGreen.xmin) / Math.max(1, bboxMagenta.xmax - bboxMagenta.xmin);
+      const scaleY = (bboxGreen.ymax - bboxGreen.ymin) / Math.max(1, bboxMagenta.ymax - bboxMagenta.ymin);
+      if (scaleX < 0.6 || scaleX > 1.5 || scaleY < 0.6 || scaleY > 1.5) {
+        // 缩放比例超出合理区间，说明不是同一部件，别硬凑
+        throw new Error('两版前景尺寸不一致，可能被模型重绘');
+      }
+      const tx = bboxGreen.xmin - bboxMagenta.xmin * scaleX;
+      const ty = bboxGreen.ymin - bboxMagenta.ymin * scaleY;
+      const sample = canvasFromImage(magentaImage, width, height);
+      const normCanvas = document.createElement('canvas');
+      normCanvas.width = width;
+      normCanvas.height = height;
+      const normCtx = normCanvas.getContext('2d');
+      // 画布外用洋红背景色兜底，避免透明像素（黑色）混进差分
+      normCtx.fillStyle = `rgb(${bgMagenta.r},${bgMagenta.g},${bgMagenta.b})`;
+      normCtx.fillRect(0, 0, width, height);
+      normCtx.setTransform(scaleX, 0, 0, scaleY, tx, ty);
+      normCtx.drawImage(sample, 0, 0);
+      magentaData = normCtx.getImageData(0, 0, width, height).data;
+      const nextBBox = foregroundBBox(magentaData, width, height, bgMagenta, 1);
+      if (nextBBox) bboxMagenta = nextBBox;
+      offsetX = 0;
+      offsetY = 0;
+      normalized = { scaleX, scaleY };
     }
     const refined = refineDualOffset(greenData, magentaData, width, height, bg, bgMagenta, { x: offsetX, y: offsetY });
     offsetX = refined.x;
@@ -3448,7 +3851,7 @@ function dualKeyAtlas(greenImage, magentaImage, opts) {
   canvas.width = width;
   canvas.height = height;
   canvas.getContext('2d').putImageData(output, 0, 0);
-  return { canvas, offsetX, offsetY, cols, rows, cellOffsets };
+  return { canvas, offsetX, offsetY, cols, rows, cellOffsets, normalized };
 }
 
 // 单图兜底：按实际背景色从四周泛洪，把连通的背景整片抠掉（不再假设背景必须是绿色）
@@ -3684,6 +4087,9 @@ async function extractAtlasAssets(options = {}) {
       log(`双背景差分抠图完成（对齐位移 ${keyed.offsetX},${keyed.offsetY}px` +
         (diverged ? `，按格局部分对齐：${keyed.cols}×${keyed.rows} 中 ${diverged} 格位移不同，已逐格校正` : '') +
         `）`, 'ok');
+      if (keyed.normalized) {
+        log(`洋红版已按包围盒归一（${keyed.normalized.scaleX.toFixed(2)}× ${keyed.normalized.scaleY.toFixed(2)}×）`, 'ok');
+      }
     } catch (e) {
       log('双背景抠图失败，本批退回单图自适应去底：' + e.message, 'err');
     }
@@ -4602,6 +5008,10 @@ function splitOverlayAssetName(split) {
   return '__overlay__' + split.component;
 }
 
+function splitContentAssetName(split) {
+  return '__content__' + split.component;
+}
+
 // 部件素材解析：先同名，找不到时按位置匹配旧命名素材。
 function resolveAssetForComponent(component) {
   if (!component || !Array.isArray(component.box)) return null;
@@ -4618,8 +5028,8 @@ function findAppliedSplit(componentName, assetNames) {
     (!assetNames || assetNames.has(split.baseName))) || null;
 }
 
-// 已采用的分层部件：把单个图片叶子换成「底框 + 覆盖层」的父子结构。
-// 底框用共享组件实例，覆盖层各自一张图；不改未拆分部件。
+// 已采用的分层部件：把单个图片叶子换成「底框 [+ 内容层] + 覆盖层」的父子结构。
+// 底框用共享组件实例，内容层/覆盖层各自一张图；不改未拆分部件。
 function applySplitToItem(item, split) {
   const scaleX = item.w / Math.max(1, split.width || 1);
   const scaleY = item.h / Math.max(1, split.height || 1);
@@ -4674,6 +5084,50 @@ function applySplitToItem(item, split) {
     clearFills: false,
     children: []
   };
+  // 三层拆分：底框与覆盖层之间插入内容层（人物等主体）
+  let contentChild = null;
+  if (split.contentBase64) {
+    const cb = split.contentBoxPixels || { x: 0, y: 0, width: split.width, height: split.height };
+    contentChild = {
+      type: 'RECTANGLE',
+      name: '内容层 ' + split.contentName,
+      x: Math.round((cb.x || 0) * scaleX),
+      y: Math.round((cb.y || 0) * scaleY),
+      w: Math.max(1, Math.round((cb.width || split.width || 1) * scaleX)),
+      h: Math.max(1, Math.round((cb.height || split.height || 1) * scaleY)),
+      hidden: false,
+      fills: null,
+      strokes: null,
+      radius: null,
+      text: null,
+      fontSize: null,
+      font: null,
+      align: null,
+      layout: null,
+      gap: null,
+      padding: null,
+      assetName: splitContentAssetName(split),
+      componentKey: null,
+      clearFills: false,
+      children: []
+    };
+  }
+  // 分层部件内缩：围绕整个 item 的中心等比缩小，修正发光框比原图大一圈
+  const inset = clamp(Number(settings.splitInset) || 0, 0, 15) / 100;
+  const insetChild = child => {
+    const newW = Math.max(1, Math.round(child.w * (1 - inset)));
+    const newH = Math.max(1, Math.round(child.h * (1 - inset)));
+    // 以子节点自身中心为基准，朝 item 中心等比收缩，保证缩放前后中心不变
+    const cx = child.x + child.w / 2;
+    const cy = child.y + child.h / 2;
+    child.x = Math.round(item.w / 2 - newW / 2 + (cx - item.w / 2) * (1 - inset));
+    child.y = Math.round(item.h / 2 - newH / 2 + (cy - item.h / 2) * (1 - inset));
+    child.w = newW;
+    child.h = newH;
+  };
+  insetChild(baseChild);
+  if (contentChild) insetChild(contentChild);
+  insetChild(overlayChild);
   item.type = 'FRAME';
   item.assetName = null;
   item.fills = null;
@@ -4685,7 +5139,7 @@ function applySplitToItem(item, split) {
   item.clipsContent = false;
   item.split = true;
   item.name = item.name + ' · 分层';
-  item.children = [baseChild, overlayChild];
+  item.children = contentChild ? [baseChild, contentChild, overlayChild] : [baseChild, overlayChild];
 }
 
 function buildEditableNode(specNode, parentSpec, path, matchResult, assetNames) {
@@ -4876,13 +5330,20 @@ function buildEditablePlan() {
   };
   walkAssets(root);
   fallbacks.forEach(item => addUsedAsset(item.assetName));
-  // 分层覆盖层不在 state.assets 里，单独作为还原素材带上；共享底框也要确保带上。
+  // 分层覆盖层/内容层不在 state.assets 里，单独作为还原素材带上；共享底框也要确保带上。
   appliedSplits.forEach(split => {
     addUsedAsset(split.baseName);
     const overlayName = splitOverlayAssetName(split);
     if (!usedNames.has(overlayName)) {
       usedNames.add(overlayName);
       usedAssets.push({ name: overlayName, base64: split.overlayBase64 });
+    }
+    if (split.contentBase64) {
+      const contentName = splitContentAssetName(split);
+      if (!usedNames.has(contentName)) {
+        usedNames.add(contentName);
+        usedAssets.push({ name: contentName, base64: split.contentBase64 });
+      }
     }
   });
 
@@ -4989,6 +5450,8 @@ $('btn-restore').onclick = async () => {
       width: plan.width,
       height: plan.height,
       backgroundBase64: state.backgroundBase64,
+      projectId: state.project.id,
+      projectName: state.project.name,
       components: plan.items
     });
     state.restoredFrameId = res.id;
@@ -5038,7 +5501,9 @@ $('btn-restore-editable').onclick = async () => {
       root: plan.root,
       assets: plan.assets,
       componentDefs: plan.componentDefs,
-      fallbacks: plan.fallbacks
+      fallbacks: plan.fallbacks,
+      projectId: state.project.id,
+      projectName: state.project.name
     });
     $('editable-result').textContent =
       `上次可编辑还原：${res.name}（节点 ${res.nodes}，图片 ${res.images}，AutoLayout ${res.autoLayouts}，` +
@@ -5079,6 +5544,870 @@ $('btn-sync').onclick = syncToCanvas;
 $('btn-sync-3').onclick = syncToCanvas;
 
 
+// ============ 第 6 步：增量交互状态（在已有成品上只生成新增/变更的控件） ============
+// 输入 = 基线 Frame（建议可编辑还原稿）+ 命名规范标记的局部区域；
+// 只对每个局部区域生成状态图集，回填时 clone 基线、只替换区域内的旧节点。
+const INC_KINDS = {
+  // 静态部件：单状态，不含文字
+  bg: { label: '背景/底图', states: ['default'], bleed: true },
+  plate: { label: '底板/面板', states: ['default'], bleed: true },
+  frame: { label: '边框/窗口框', states: ['default'], bleed: true },
+  title: { label: '标题栏/横幅', states: ['default'], bleed: true },
+  ornament: { label: '装饰件', states: ['default'] },
+  slot: { label: '物品格', states: ['default', 'selected', 'locked'] },
+  badge: { label: '徽章/头像框', states: ['default', 'selected', 'locked'] },
+  input: { label: '输入框', states: ['default', 'focus', 'disabled'] },
+  icon: { label: '图标', states: ['default'] },
+  track: { label: '空轨道/槽', states: ['default'] },
+  barfill: { label: '填充条', states: ['default'] },
+  // 交互控件：多状态
+  toggle: { label: '开关', states: ['off', 'on'] },
+  radio: { label: '单选组', states: ['default', 'selected'] },
+  tabs: { label: '页签', states: ['default', 'selected'] },
+  check: { label: '复选', states: ['off', 'on', 'indeterminate'] },
+  btn: { label: '按钮态', states: ['default', 'hover', 'pressed', 'disabled'] }
+};
+const INC_STATIC_KINDS = new Set([
+  'bg', 'plate', 'frame', 'title', 'ornament', 'slot', 'badge', 'input', 'icon', 'track', 'barfill'
+]);
+// 静态部件的结构约束：决定中空/满铺/留槽，是出图质量的关键
+const INC_STRUCTURE_HINT = {
+  bg: 'a full-bleed background image. Cover the whole cell edge to edge with no transparent margin. No widgets, no frames, no text, no character; keep the composition calm so UI can sit on top. If a tileable background is requested, make opposite edges continue seamlessly.',
+  plate: 'a base panel/plate filling the footprint with solid or semi-transparent material. Flat or gently beveled interior, decorative rim, uniform rim thickness on all sides so the middle can stretch in 9-slice. Keep the inner area free of icons and text.',
+  frame: 'ONLY the border/frame ring. The whole interior must stay the same flat background color so it is keyed out; never fill the interior with material. Even border width on all sides, ornate corners, straight stretchable edges.',
+  title: 'a horizontal title bar / banner, elongated and symmetric, with ornate ends and a clear empty middle band reserved for native text. Do not draw any glyph or lettering.',
+  ornament: 'one isolated decorative motif (corner piece, filigree, ribbon, crest). Fully transparent surroundings, no panel behind it, no outer drop shadow.',
+  slot: 'a square item slot with a recessed inner socket and a raised rim, empty center. Quality is expressed only through rim color and glow, not through extra ornaments.',
+  badge: 'a badge / portrait ring with a hollow center for content, thick ornamental rim, symmetric silhouette. Do not draw any avatar, icon or number inside.',
+  input: 'an input field with a hollow interior and a thin rim. Focus adds an outer glow while the silhouette stays identical; disabled is desaturated.',
+  icon: 'one single game icon with a bold readable silhouette, centered, no frame, no text, designed to stay readable at small size.',
+  track: 'an empty bar/track: a long groove or rail with end caps, no fill, no text, no glow in the middle. Keep it horizontally symmetric.',
+  barfill: 'a filled bar: solid or gradient fill with a bright leading edge, same height as its track, no track behind it, no text.',
+  toggle: 'a switch made of one track plus a circular knob. Off = knob at the LEFT end, track dim; on = the same track with the knob at the RIGHT end, rim and knob glowing.',
+  radio: 'one segmented option button with a closed rectangular contour, rim and inner face. Selected = the same contour with glowing rim and brighter fill.',
+  tabs: 'one tab with a closed contour. Selected = the same tab with glowing rim or underline and brighter fill.',
+  check: 'a checkbox. Off = empty box; on = the same box with a check mark and glow; indeterminate = the same box with a horizontal dash, no glow.',
+  btn: 'a button with a closed contour, rim and inner face. Hover = brighter rim; pressed = darker inset with reduced highlight; disabled = desaturated with no highlight.'
+};
+const INC_STATE_HINT = {
+  toggle: 'off = knob at the LEFT end, track dim, no glow; on = the very same track with the knob at the RIGHT end — rim glows, material may shift to warmer temperature or higher emissivity, inner track fill may brighten. Track silhouette never changes.',
+  radio: 'default = unselected: cool dark metal, muted rim, no glow, inset fill dim; selected = the very same rectangular button — rim glows (cold white, warm orange, or red-hot depending on the UI kit), fill brightens, material temperature shifts (warmer, charged, energized), emissive halo may bleed outside the rim. Outer silhouette never changes.',
+  tabs: 'default = inactive tab, neutral cool tone; selected = the same tab — glowing underline or rim, brighter inner fill, material temperature shift, optional emissive edge. Outer silhouette never changes.',
+  check: 'off = empty box, neutral; on = the same box with a check mark and glow — rim and check mark may shift to warmer temperature, emissive; indeterminate = the same box with a horizontal dash and dim glow. Outer silhouette never changes.',
+  btn: 'default = normal; hover = brighter rim, slight emissive edge; pressed = darker inset with reduced highlight, warmer temperature at the bevel; disabled = desaturated, no glow, matte. Outer silhouette never changes.',
+  slot: 'default = empty socket; selected = the same socket with a glowing rim and warmer material temperature; locked = the same socket desaturated with a lock-like dim overlay. Inner area stays empty in every state.',
+  badge: 'default = normal rim; selected = brighter rim with glow and warmer emissive edge; locked = desaturated rim. Center stays hollow in every state.',
+  input: 'default = neutral rim; focus = outer glow with identical silhouette, warmer rim temperature; disabled = desaturated with no glow. Interior stays empty.',
+  bg: 'no state variation; keep the single cell identical.',
+  plate: 'no state variation; keep the single cell identical.',
+  frame: 'no state variation; keep the single cell identical.',
+  title: 'no state variation; keep the single cell identical.',
+  ornament: 'no state variation; keep the single cell identical.',
+  icon: 'no state variation; keep the single cell identical.',
+  track: 'no state variation; keep the single cell identical.',
+  barfill: 'no state variation; keep the single cell identical.'
+};
+let incrementBusy = false;
+let incrementAbort = false;
+
+function incEsc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, ch =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+const INC_KIND_PATTERN = 'toggle|radio|tabs|check|btn|bg|plate|frame|title|ornament|slot|badge|input|icon|track|barfill';
+
+function parseIncrementMarker(name) {
+  const match = new RegExp(`^\\s*@(${INC_KIND_PATTERN})\\s*[:：]\\s*(.*)$`, 'i').exec(String(name || ''));
+  if (!match) return null;
+  return { kind: match[1].toLowerCase(), label: (match[2] || '').trim() };
+}
+
+function cleanIncrementName(name) {
+  return String(name || '')
+    .replace(new RegExp(`^\\s*@(${INC_KIND_PATTERN}|state)\\s*[:：]\\s*`, 'i'), '')
+    .trim() || '未命名';
+}
+
+// 单选/页签：按选项数量把区域横向均分（手动画框、或选项数与现有子层不一致时用）
+function layoutIncrementOptionItems(patch) {
+  const count = Math.max(1, patch.options.length);
+  const gap = count > 1 ? Math.round(patch.region.w * 0.02) : 0;
+  const cellWidth = Math.floor((patch.region.w - gap * (count - 1)) / count);
+  patch.items = patch.options.map((name, index) => ({
+    name,
+    rect: {
+      x: Math.round(patch.region.x + index * (cellWidth + gap)),
+      y: patch.region.y,
+      w: Math.max(1, cellWidth),
+      h: patch.region.h
+    }
+  }));
+}
+
+function collectIncrementPatches(node, out, depth) {
+  if (!node || depth > 12) return;
+  const marker = parseIncrementMarker(node.name);
+  if (marker) {
+    const spec = INC_KINDS[marker.kind];
+    const region = {
+      x: Math.round(node.x), y: Math.round(node.y),
+      w: Math.max(1, Math.round(node.w)), h: Math.max(1, Math.round(node.h))
+    };
+    const kids = (node.children || []).filter(kid => !/^\s*@state\b/i.test(kid.name));
+    const patch = {
+      id: 'inc-' + Date.now().toString(36) + '-' + out.length,
+      kind: marker.kind,
+      label: marker.label || cleanIncrementName(node.name),
+      // 兼容旧数据：shape/stateHint 不再在 UI 显示，notes 是唯一补充说明入口
+      notes: '',
+      shape: '',
+      stateHint: '',
+      nodeName: node.name,
+      source: 'node',
+      region,
+      states: spec.states.slice(),
+      options: [],
+      items: [],
+      assets: {},
+      status: ''
+    };
+    if ((marker.kind === 'radio' || marker.kind === 'tabs') && kids.length) {
+      patch.items = kids.map(kid => ({
+        name: cleanIncrementName(kid.name),
+        rect: {
+          x: Math.round(kid.x), y: Math.round(kid.y),
+          w: Math.max(1, Math.round(kid.w)), h: Math.max(1, Math.round(kid.h))
+        }
+      }));
+      patch.options = patch.items.map(item => item.name);
+    } else {
+      patch.items = [{ name: patch.label, rect: region }];
+    }
+    out.push(patch);
+    return; // 已标记节点内部不再当作独立补丁扫描
+  }
+  (node.children || []).forEach(kid => collectIncrementPatches(kid, out, depth + 1));
+}
+
+function renderIncrementStyle() {
+  const inc = state.incremental;
+  const fallback = (state.styleReferences || []).find(ref => ref && ref.base64);
+  const own = !!inc.styleBase64;
+  $('btn-inc-style').textContent = own
+    ? '风格参考：' + (inc.styleName || '已选择')
+    : (fallback ? '风格参考：复用流程参考 #1' : '风格参考：未选择（会用基线灰块）');
+  $('btn-inc-style-clear').disabled = !own;
+  $('btn-inc-control').textContent = inc.controlRefBase64
+    ? '控件参考：' + (inc.controlRefName || '已选择')
+    : '控件参考（可选）：未选择';
+  $('btn-inc-control-clear').disabled = !inc.controlRefBase64;
+}
+
+function renderIncrementPanel() {
+  const inc = state.incremental;
+  $('inc-base-info').textContent = inc.baseNodeId
+    ? `基线：${inc.baseName}（${Math.round(inc.baseWidth)}×${Math.round(inc.baseHeight)}），扫描到 ${inc.patches.length} 处增量`
+    : '先选中基线 Frame（建议用「可编辑还原」生成的 Frame），再点扫描。';
+  $('btn-inc-add').disabled = !inc.baseNodeId;
+  $('btn-inc-clear').disabled = !inc.patches.length;
+  $('btn-inc-generate').disabled = !inc.patches.length || incrementBusy;
+  $('btn-inc-stop').disabled = !incrementBusy;
+  ensureIncrementPreview();
+  const list = $('inc-list');
+  if (!inc.patches.length) {
+    list.innerHTML = '<div class="muted">还没有增量项。按命名规范给图层改名后重新扫描，或选中节点手动加一处。</div>';
+    updateIncrementResult();
+    return;
+  }
+  list.innerHTML = inc.patches.map(patch => {
+    const isOption = patch.kind === 'radio' || patch.kind === 'tabs';
+    const assetKeys = Object.keys(patch.assets || {});
+    return `
+    <div class="inc-card" data-id="${incEsc(patch.id)}" style="border:1px solid #3a3a3a;border-radius:4px;padding:6px;margin:6px 0">
+      <div class="row" style="margin:0 0 4px">
+        <select data-field="kind" style="flex:0 0 92px">
+          ${Object.keys(INC_KINDS).map(kind => `<option value="${kind}"${kind === patch.kind ? ' selected' : ''}>${INC_KINDS[kind].label}</option>`).join('')}
+        </select>
+        <input data-field="label" value="${incEsc(patch.label)}" style="flex:1"${INC_STATIC_KINDS.has(patch.kind) ? ' title="该类型不生成文字，标签仅用于命名"' : ''}>
+        ${INC_STATIC_KINDS.has(patch.kind) ? '<span class="muted" style="flex:0 0 auto;font-size:10px">无文字</span>' : ''}
+        <button data-act="del" class="ghost">×</button>
+      </div>
+      <div class="muted">区域 ${patch.region.x},${patch.region.y} · ${patch.region.w}×${patch.region.h}${patch.nodeName ? ' · ' + incEsc(patch.nodeName) : ''}</div>
+      <div class="row" style="margin:4px 0 0">
+        <span class="muted" style="flex:0 0 34px">状态</span>
+        <input data-field="states" value="${incEsc(patch.states.join(','))}" style="flex:1">
+      </div>
+      ${isOption ? `<div class="row" style="margin:4px 0 0">
+        <span class="muted" style="flex:0 0 34px">选项</span>
+        <input data-field="options" value="${incEsc(patch.options.join('、'))}" style="flex:1">
+      </div>` : ''}
+      <div class="row" style="margin:4px 0 0">
+        <span class="muted" style="flex:0 0 52px">补充说明</span>
+        <input data-field="notes" value="${incEsc(patch.notes || '')}" placeholder="可选：任何补充要求都行——轮廓形状、状态差异、风格自由度、特殊效果……都可以写" style="flex:1">
+      </div>
+      <div class="muted">${assetKeys.length
+        ? '状态图：' + assetKeys.map(state => `${incEsc(state)} ${patch.assets[state].rect.w}×${patch.assets[state].rect.h}`).join('，')
+        : '尚未生成状态图'}</div>
+      ${patch.status ? `<div class="muted">${incEsc(patch.status)}</div>` : ''}
+    </div>`;
+  }).join('');
+  updateIncrementResult();
+  renderIncrementStyle();
+}
+
+function updateIncrementResult() {
+  const inc = state.incremental;
+  const done = inc.patches.filter(patch => Object.keys(patch.assets || {}).length).length;
+  $('inc-result').textContent = inc.patches.length
+    ? `已生成 ${done}/${inc.patches.length} 处状态图；回填只生成 1 个 Frame，状态图叠在控件同一位置（默认态可见，单选组只放默认态）。`
+    : '';
+  $('btn-inc-apply').disabled = incrementBusy || !done;
+}
+
+async function scanIncrementBase() {
+  const selection = await callPlugin('get-selection');
+  const node = selection && selection.node;
+  if (!node) throw new Error('请先在画布选中基线 Frame');
+  if (node.incrementOf) {
+    throw new Error('这是插件回填生成的状态帧，请选原始基线 Frame 再扫描');
+  }
+  log('正在导出基线 Frame 与图层结构…');
+  const exported = await callPlugin('export-selection', { nodeId: node.id });
+  const inc = state.incremental;
+  inc.baseNodeId = exported.nodeId;
+  inc.baseName = exported.name;
+  inc.baseWidth = exported.width;
+  inc.baseHeight = exported.height;
+  inc.baseBase64 = exported.base64;
+  inc.origin = exported.origin;
+  inc.patches = [];
+  inc.states = [];
+  collectIncrementPatches(exported.structure, inc.patches, 0);
+  if (!inc.patches.length) {
+    log('基线里没有找到带 @ 命名的图层（@toggle/@radio/@tabs/@check/@btn 或 @bg/@plate/@frame 等静态部件）。' +
+        '先按规范改名再扫描，或选中一个节点用「把当前选中节点加为一处」。', 'err');
+  } else {
+    log(`扫描到 ${inc.patches.length} 处增量：` +
+        inc.patches.map(patch => `${patch.kind}:${patch.label}`).join('、'), 'ok');
+  }
+  renderIncrementPanel();
+  saveTaskState(true);
+}
+
+async function addManualIncrementPatch() {
+  const inc = state.incremental;
+  if (!inc.baseNodeId || !inc.origin) throw new Error('先扫描基线');
+  const selection = await callPlugin('get-selection');
+  const node = selection && selection.node;
+  if (!node) throw new Error('请先在画布选中一个节点作为增量区域');
+  const region = {
+    x: Math.round(node.absX - inc.origin.x),
+    y: Math.round(node.absY - inc.origin.y),
+    w: Math.max(1, Math.round(node.width)),
+    h: Math.max(1, Math.round(node.height))
+  };
+  const label = node.name || '新增控件';
+  inc.patches.push({
+    id: 'inc-manual-' + Date.now().toString(36),
+    kind: 'btn',
+    label,
+    nodeName: node.name,
+    source: 'node',
+    region,
+    shape: '',
+    states: INC_KINDS.btn.states.slice(),
+    options: [],
+    items: [{ name: label, rect: region }],
+    assets: {},
+    status: '手动添加，未生成'
+  });
+  renderIncrementPanel();
+  saveTaskState();
+  log(`已添加一处增量区域：${label}（${region.w}×${region.h}）`, 'ok');
+}
+
+// 基线预览 + 手动画框（节点优先，画框兜底）
+let incrementPreviewImage = null;
+let incrementPreviewFor = '';
+let incrementDrag = null;
+
+async function ensureIncrementPreview() {
+  const inc = state.incremental;
+  const canvas = $('inc-canvas');
+  if (!inc.baseBase64 || !inc.baseWidth || !inc.baseHeight) {
+    canvas.style.display = 'none';
+    return;
+  }
+  if (incrementPreviewFor !== inc.baseNodeId || !incrementPreviewImage) {
+    try {
+      incrementPreviewImage = await imageFromBase64(inc.baseBase64);
+      incrementPreviewFor = inc.baseNodeId;
+    } catch (e) {
+      return;
+    }
+  }
+  const width = Math.round(inc.baseWidth);
+  const height = Math.round(inc.baseHeight);
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  canvas.style.display = 'block';
+  drawIncrementPreview();
+}
+
+function drawIncrementPreview(dragRect) {
+  const inc = state.incremental;
+  const canvas = $('inc-canvas');
+  if (!incrementPreviewImage || canvas.style.display === 'none') return;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(incrementPreviewImage, 0, 0, canvas.width, canvas.height);
+  const scale = canvas.width / Math.max(1, inc.baseWidth);
+  ctx.textBaseline = 'top';
+  inc.patches.forEach((patch, index) => {
+    ctx.strokeStyle = 'rgba(255,80,80,0.95)';
+    ctx.lineWidth = Math.max(2, Math.round(scale * 2));
+    ctx.strokeRect(patch.region.x, patch.region.y, patch.region.w, patch.region.h);
+    ctx.fillStyle = 'rgba(255,80,80,0.95)';
+    ctx.font = `${Math.max(10, Math.round(12 * scale))}px sans-serif`;
+    ctx.fillText(`${index + 1}. ${patch.label}`, patch.region.x + 4,
+      patch.region.y + Math.max(10, Math.round(12 * scale)));
+  });
+  if (dragRect) {
+    ctx.strokeStyle = 'rgba(80,180,255,0.95)';
+    ctx.lineWidth = Math.max(2, Math.round(scale * 2));
+    ctx.strokeRect(dragRect.x, dragRect.y, dragRect.w, dragRect.h);
+  }
+}
+
+function incrementCanvasPoint(event) {
+  const canvas = $('inc-canvas');
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  return {
+    x: (event.clientX - rect.left) * canvas.width / rect.width,
+    y: (event.clientY - rect.top) * canvas.height / rect.height
+  };
+}
+
+$('inc-canvas').addEventListener('mousedown', event => {
+  const point = incrementCanvasPoint(event);
+  if (!point) return;
+  incrementDrag = { startX: point.x, startY: point.y, x: point.x, y: point.y, w: 0, h: 0 };
+  event.preventDefault();
+});
+window.addEventListener('mousemove', event => {
+  if (!incrementDrag) return;
+  const point = incrementCanvasPoint(event);
+  if (!point) return;
+  incrementDrag.x = Math.min(incrementDrag.startX, point.x);
+  incrementDrag.y = Math.min(incrementDrag.startY, point.y);
+  incrementDrag.w = Math.abs(point.x - incrementDrag.startX);
+  incrementDrag.h = Math.abs(point.y - incrementDrag.startY);
+  drawIncrementPreview({ x: incrementDrag.x, y: incrementDrag.y, w: incrementDrag.w, h: incrementDrag.h });
+});
+window.addEventListener('mouseup', () => {
+  if (!incrementDrag) return;
+  const drag = incrementDrag;
+  incrementDrag = null;
+  const inc = state.incremental;
+  if (!inc.baseNodeId || drag.w < 8 || drag.h < 8) {
+    drawIncrementPreview();
+    return;
+  }
+  const region = {
+    x: Math.round(clamp(drag.x, 0, inc.baseWidth)),
+    y: Math.round(clamp(drag.y, 0, inc.baseHeight)),
+    w: Math.max(1, Math.round(drag.w)),
+    h: Math.max(1, Math.round(drag.h))
+  };
+  const index = inc.patches.length + 1;
+  inc.patches.push({
+    id: 'inc-box-' + Date.now().toString(36),
+    kind: 'btn',
+    label: '框选区域 ' + index,
+    nodeName: '',
+    source: 'box',
+    region,
+    notes: '',
+    shape: '',
+    stateHint: '',
+    states: INC_KINDS.btn.states.slice(),
+    options: [],
+    items: [{ name: '区域 ' + index, rect: region }],
+    assets: {},
+    status: '手动画框，未生成'
+  });
+  renderIncrementPanel();
+  saveTaskState();
+  log(`已框选一处增量区域：${region.w}×${region.h}，形态默认「按钮态」，可在卡片里改。`, 'ok');
+});
+
+function trimAlphaBBox(canvas) {
+  const width = canvas.width;
+  const height = canvas.height;
+  const data = canvas.getContext('2d').getImageData(0, 0, width, height).data;
+  let xmin = width, ymin = height, xmax = -1, ymax = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (data[(y * width + x) * 4 + 3] > 8) {
+        if (x < xmin) xmin = x;
+        if (x > xmax) xmax = x;
+        if (y < ymin) ymin = y;
+        if (y > ymax) ymax = y;
+      }
+    }
+  }
+  if (xmax < xmin || ymax < ymin) return null;
+  const out = document.createElement('canvas');
+  out.width = xmax - xmin + 1;
+  out.height = ymax - ymin + 1;
+  out.getContext('2d').drawImage(canvas, xmin, ymin, out.width, out.height, 0, 0, out.width, out.height);
+  return { canvas: out, x: xmin, y: ymin };
+}
+
+function incrementAtlasPrompt(patch, states, output, styleSource, hasControlRef) {
+  // 兼容旧数据：优先 notes；否则把旧 shape/stateHint 拼起来
+  const notesRaw = String(patch.notes || '').trim()
+    || [patch.shape, patch.stateHint].map(s => String(s || '').trim()).filter(Boolean).join('；');
+  // 如果 notes 里有中文比喻 → 提示模型自行翻译成具体的英文材质/物理词
+  const notes = notesRaw
+    ? (hasCnChars(notesRaw)
+        ? `${notesRaw}\n(Translate this into concrete English material/physical terms in your mind before drawing — e.g. "red-hot iron edge", "thermal emissive rim", "cherry-red corona", "cool gunmetal gray".)`
+        : notesRaw)
+    : '';
+
+  return `
+You are a senior game-UI artist producing a state sheet for exactly ONE existing control.
+
+Images:
+- Image 1: placement crop from the game UI. It is a flat gray blockout, NOT the final art. It defines ONLY the footprint: position, width, height, corner radius and alignment.
+- Image 2: ${styleSource === 'base'
+    ? 'the full existing UI of the same game, used ONLY for palette, materials, lighting and ornament language.'
+    : 'art-direction reference of the same game: palette, metal trim, bevels, ornament language, light direction, level of detail.'}${hasControlRef ? `
+- Image 3: a real existing control of the same role from this game. Its OUTER SHAPE, frame construction and trim are the primary source of truth. Reuse them, only re-fit to Image 1's footprint.` : ''}
+
+TASK: ${INC_STATIC_KINDS.has(patch.kind)
+    ? `draw exactly ONE game-UI part (${INC_KINDS[patch.kind].label}) in a single cell, on a flat SOLID #00FF00 background.`
+    : `draw that ONE control in ${states.length} states, in a single horizontal row of ${states.length} equal cells (left to right), on a flat SOLID #00FF00 background.`}
+
+PART STRUCTURE (this defines what to draw): ${INC_STRUCTURE_HINT[patch.kind] || INC_STRUCTURE_HINT.btn}
+
+${notes ? `SUPPLEMENTARY NOTES from the artist — HIGHEST PRIORITY, read carefully before drawing:
+${notes}
+- These notes may mix shape, state-difference, style-freedom, and special-effect requirements. ALL of them must be satisfied together.
+- Interpret them reasonably: "keep the same visual language as Image 2" and "don't copy Image 2 exactly" are NOT contradictory — they mean match the genre, tone, material vocabulary and complexity level, but feel free to vary the details.
+- Outer silhouette (rule 1) and rim size (rule 3b) still cannot change — only appearance/material/glow/color-temperature/fill/highlight can be changed.
+- For interactive controls (multi-state): make the selected / highlighted state UNMISTAKABLE from default at a glance — do not produce two cells that look almost identical.` : ''}
+
+HARD RULES (all must hold, but SUPPLEMENTARY NOTES above override any detail that conflicts):
+1. SILHOUETTE LOCK: the outer contour must match the visible blockout silhouette in Image 1 — same bounding box, same edge geometry, same corner radii. If the blockout is a rounded rectangle it must stay one; if it is another shape, keep that shape. Never exceed the footprint.
+2. FORBIDDEN SHAPES: ${INC_STATIC_KINDS.has(patch.kind)
+    ? 'follow PART STRUCTURE and Image 1 exactly; do not add extra silhouettes, floating ornaments or a second nested frame.'
+    : 'never turn the control into a circle, pill, capsule, shield, diamond, badge, medallion, gem or knob unless that exact shape is visible in Image 1.'}
+3. GEOMETRY LOCK: all cells share identical size, scale, rotation and outer contour. Do not move or resize the control between cells.
+3b. STATE SIZE LOCK: the rim / outer contour must keep the exact same visual size in every state — never larger or smaller between states. Glow may bleed slightly outside the rim, but the body itself must not change size.
+4. STATE LOCK: the appearance difference between states — ${INC_STATE_HINT[patch.kind] || 'highlighted vs normal'}. If SUPPLEMENTARY NOTES is present, it fully defines how states differ; otherwise follow this default.
+5. STYLE LOCK: match the visual language of Image 2${hasControlRef ? ' and Image 3' : ''} — same genre, same palette range, same material vocabulary, same light direction, same level of detail. But you do NOT need to copy any specific frame construction, trim pattern, or detail exactly. Artistic freedom within the genre is encouraged.${hasControlRef ? '' : `
+5b. No isolated control reference is provided: inspect Image 2 for ${INC_STATIC_KINDS.has(patch.kind)
+      ? 'panels, frames, ornaments or slots of the same role and reuse their genre / palette / light direction'
+      : 'buttons, segmented controls or switches of the same role and reuse their genre / palette / light direction'}.`}
+6. NO TEXT: no letters, numbers, labels, watermark or icon unrelated to the control.
+7. NO SURROUNDINGS: ${INC_STATIC_KINDS.has(patch.kind)
+    ? 'only the described part — no extra page content, no unrelated props, no second frame and no outer drop shadow.'
+    : 'no page background, panels, dividers, frames or outer drop shadow around the control.'}
+8. ${INC_KINDS[patch.kind] && INC_KINDS[patch.kind].bleed
+    ? 'Fill the whole cell: the part must reach all four cell edges with no empty margin, so it can tile or stretch without gaps.'
+    : 'Each control sits centered in its own cell with 8-12% empty margin; never crop, bleed across cells or stretch.'}
+
+States in order: ${states.join(', ')}.
+Output about ${output.aspectLabel} (${output.width}x${output.height}px, each cell about ${output.cellWidth}x${output.cellHeight}px).
+`.trim();
+}
+
+// 判断字符串是否含中文字符
+function hasCnChars(s) { return /[\u4e00-\u9fff]/.test(s); }
+
+async function generateIncrementAssets() {
+  const inc = state.incremental;
+  if (!inc.baseBase64) throw new Error('基线图片缺失，请重新扫描');
+  const baseImage = await imageFromBase64(inc.baseBase64);
+  const flowStyle = (state.styleReferences || []).find(ref => ref && ref.base64);
+  const styleBase64 = inc.styleBase64 || (flowStyle && flowStyle.base64) || inc.baseBase64;
+  const styleSource = inc.styleBase64 ? 'own' : (flowStyle ? 'flow' : 'base');
+  const controlRef = inc.controlRefBase64 || '';
+  const scaleX = baseImage.naturalWidth / Math.max(1, inc.baseWidth);
+  const scaleY = baseImage.naturalHeight / Math.max(1, inc.baseHeight);
+  let stopped = false;
+  for (const patch of inc.patches) {
+    if (incrementAbort) { stopped = true; break; }
+    const item = patch.items[0];
+    if (!item) {
+      patch.status = '没有可生成的区域';
+      continue;
+    }
+    const states = patch.states.filter(Boolean);
+    if (!states.length) {
+      patch.status = '至少需要一个状态';
+      continue;
+    }
+    let pad = Math.max(4, Math.round(Math.max(item.rect.w, item.rect.h) * 0.15));
+    // 单选/页签：不要把相邻选项裁进来，否则模型会看到多个按钮
+    if (patch.items.length > 1) {
+      const rightNeighbor = patch.items
+        .filter(other => other !== item && other.rect.x >= item.rect.x + item.rect.w)
+        .sort((a, b) => a.rect.x - b.rect.x)[0];
+      if (rightNeighbor) {
+        const gap = rightNeighbor.rect.x - (item.rect.x + item.rect.w);
+        if (gap > 0) pad = Math.min(pad, Math.max(2, Math.floor(gap / 2)));
+      }
+    }
+    const cx = clamp(item.rect.x - pad, 0, inc.baseWidth);
+    const cy = clamp(item.rect.y - pad, 0, inc.baseHeight);
+    const cw = clamp(item.rect.x + item.rect.w + pad, cx + 1, inc.baseWidth) - cx;
+    const ch = clamp(item.rect.y + item.rect.h + pad, cy + 1, inc.baseHeight) - cy;
+    const crop = document.createElement('canvas');
+    crop.width = Math.max(1, Math.round(cw * scaleX));
+    crop.height = Math.max(1, Math.round(ch * scaleY));
+    crop.getContext('2d').drawImage(
+      baseImage, cx * scaleX, cy * scaleY, crop.width, crop.height, 0, 0, crop.width, crop.height
+    );
+    const cropBase64 = crop.toDataURL('image/png').split(',')[1];
+
+    const cellWidth = Math.max(64, Math.round(crop.width * 2));
+    const cellHeight = Math.max(64, Math.round(crop.height * 2));
+    const width = cellWidth * states.length;
+    const height = cellHeight;
+    const aspect = nearestAspect(width, height);
+    const tier = resolutionTier(width, height);
+
+    patch.status = '生成中…';
+    renderIncrementPanel();
+    log(`[增量] ${patch.kind}:${patch.label} 生成 ${states.join('/')}，比例 ${aspect.label}…`);
+    try {
+      const greenBase64 = await API.image(
+        incrementAtlasPrompt(patch, states, {
+          width, height, cellWidth, cellHeight, aspectLabel: aspect.label
+        }, styleSource, !!controlRef),
+        controlRef ? [cropBase64, styleBase64, controlRef] : [cropBase64, styleBase64],
+        { aspect: aspect.label, tier, model: settings.imageModel }
+      );
+      const greenImage = await imageFromBase64(greenBase64);
+      if (incrementAbort) { patch.status = '已停止'; break; }
+      const actual = greenImage.naturalWidth / greenImage.naturalHeight;
+      if (Math.abs(actual - aspect.ratio) / aspect.ratio > 0.12) {
+        throw new Error(`出图比例不符（期望约 ${aspect.ratio.toFixed(2)}:1，实际 ${actual.toFixed(2)}:1）`);
+      }
+      log(`[增量] ${patch.label} 洋红底版本…`);
+      const magentaBase64 = await API.image(DUAL_BG_PROMPT, [greenBase64], {
+        aspect: aspect.label, tier, model: settings.matteModel
+      });
+      const magentaImage = await imageFromBase64(magentaBase64);
+      if (incrementAbort) { patch.status = '已停止'; break; }
+      const keyed = dualKeyAtlas(greenImage, magentaImage, { cols: states.length, rows: 1 });
+      if (keyed.normalized) {
+        log(`[增量] 洋红版已按包围盒归一（${keyed.normalized.scaleX.toFixed(2)}× ${keyed.normalized.scaleY.toFixed(2)}×）`, 'ok');
+      }
+      const atlas = keyed.canvas;
+      const cellW = atlas.width / states.length;
+      const cells = states.map((stateName, index) => {
+        const cell = document.createElement('canvas');
+        cell.width = Math.max(1, Math.round(cellW));
+        cell.height = Math.max(1, Math.round(atlas.height));
+        cell.getContext('2d').drawImage(
+          atlas, Math.round(index * cellW), 0, cell.width, cell.height, 0, 0, cell.width, cell.height
+        );
+        return { stateName, cell, box: trimAlphaBBox(cell) };
+      });
+      const validCells = cells.filter(entry => entry.box);
+      if (!validCells.length) throw new Error('抠图后没有前景像素');
+      // 所有状态共用一个包围盒：保证两张状态图里控件本体大小完全一致
+      const ux0 = Math.min(...validCells.map(entry => entry.box.x));
+      const uy0 = Math.min(...validCells.map(entry => entry.box.y));
+      const ux1 = Math.max(...validCells.map(entry => entry.box.x + entry.box.canvas.width));
+      const uy1 = Math.max(...validCells.map(entry => entry.box.y + entry.box.canvas.height));
+      const uw = Math.max(1, Math.round(ux1 - ux0));
+      const uh = Math.max(1, Math.round(uy1 - uy0));
+      if (!isFinite(uw) || !isFinite(uh)) throw new Error('状态图包围盒计算失败');
+      const assets = {};
+      cells.forEach(({ stateName, cell, box }) => {
+        if (!box) return;
+        const shared = document.createElement('canvas');
+        shared.width = uw;
+        shared.height = uh;
+        const boxW = box.canvas.width;
+        const boxH = box.canvas.height;
+        shared.getContext('2d').drawImage(
+          cell, box.x, box.y, boxW, boxH, box.x - ux0, box.y - uy0, boxW, boxH
+        );
+        const sharedBase64 = shared.toDataURL('image/png').split(',')[1];
+        if (!sharedBase64 || sharedBase64.length < 50) {
+          throw new Error(`「${stateName}」切图失败（空图）`);
+        }
+        assets[stateName] = {
+          base64: sharedBase64,
+          rect: {
+            x: Math.round(cx + ux0 / atlas.width * cw),
+            y: Math.round(cy + uy0 / atlas.height * ch),
+            w: Math.max(1, Math.round(uw / atlas.width * cw)),
+            h: Math.max(1, Math.round(uh / atlas.height * ch))
+          }
+        };
+      });
+      patch.assets = assets;
+      patch.status = '已生成 ' + Object.keys(assets).join('/');
+      log(`[增量] ${patch.label} 完成：` +
+          Object.keys(assets).map(key => `${key} ${assets[key].rect.w}×${assets[key].rect.h}`).join('，'), 'ok');
+    } catch (e) {
+      patch.status = '失败：' + e.message;
+      log(`[增量] ${patch.label} 失败：${e.message}`, 'err');
+    }
+    renderIncrementPanel();
+    saveTaskState();
+  }
+  if (stopped) {
+    for (const patch of inc.patches) {
+      if (!patch.assets || !Object.keys(patch.assets).length) {
+        patch.status = '已停止';
+      }
+    }
+    log('[增量] 已按用户要求停止。已完成的素材保留，未完成的需要重新生成。', 'warn');
+  }
+}
+
+async function applyIncrementPatches() {
+  const inc = state.incremental;
+  if (!inc.baseNodeId) throw new Error('先扫描基线');
+  const ready = inc.patches.filter(patch => patch.items.length && Object.keys(patch.assets || {}).length);
+  if (!ready.length) throw new Error('没有已生成状态图的增量项');
+  const states = [];
+  ready.forEach(patch => patch.states.forEach(stateName => {
+    if (patch.assets[stateName] && !states.includes(stateName)) states.push(stateName);
+  }));
+  if (!states.length) throw new Error('状态图为空，请先生成');
+  const res = await callPlugin('apply-increment', {
+    baseNodeId: inc.baseNodeId,
+    baseName: inc.baseName,
+    projectId: state.project.id,
+    projectName: state.project.name,
+    states,
+    patches: ready.map(patch => ({
+      id: patch.id,
+      kind: patch.kind,
+      label: patch.label,
+      states: patch.states.slice(),
+      region: patch.region,
+      items: patch.items.map(item => ({ name: item.name, rect: item.rect })),
+      defaultState: patch.states.find(stateName => patch.assets[stateName]) || states[0],
+      assets: patch.assets
+    }))
+  });
+  log(`已回填增量：${res.frames} 个结果 Frame，图片 ${res.nodes} 个（同位置叠放，默认态可见），` +
+      `隐藏旧节点 ${res.hiddenNodes || 0} 个，替换旧结果 ${res.removed || 0} 个。` +
+      `结果在「${res.resultFrameName || '增量结果'}」里。`, 'ok');
+  saveTaskState(true);
+}
+
+document.querySelectorAll('#mode-tabs button').forEach(btn => {
+  btn.onclick = () => setMode(btn.dataset.mode);
+});
+$('btn-inc-scan').onclick = async () => {
+  if (incrementBusy) return;
+  incrementBusy = true;
+  renderIncrementPanel();
+  try {
+    await scanIncrementBase();
+  } catch (e) {
+    log('扫描增量失败：' + e.message, 'err');
+  }
+  incrementBusy = false;
+  renderIncrementPanel();
+};
+$('btn-inc-add').onclick = async () => {
+  try {
+    await addManualIncrementPatch();
+  } catch (e) {
+    log('添加增量区域失败：' + e.message, 'err');
+  }
+};
+$('btn-inc-clear').onclick = () => {
+  state.incremental = {
+    baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0,
+    baseBase64: null, origin: null, states: [], patches: [],
+    styleBase64: null, styleName: '', controlRefBase64: null, controlRefName: ''
+  };
+  renderIncrementPanel();
+  saveTaskState(true);
+  log('已清除增量状态。');
+};
+$('btn-inc-style').onclick = () => $('inc-style-file').click();
+$('inc-style-file').onchange = async event => {
+  const file = (event.target.files || [])[0];
+  event.target.value = '';
+  if (!file) return;
+  if (!file.type.startsWith('image/')) {
+    log('风格参考需要图片文件', 'err');
+    return;
+  }
+  try {
+    state.incremental.styleBase64 = await fileToBase64(file);
+    state.incremental.styleName = file.name;
+    renderIncrementStyle();
+    saveTaskState();
+    log('已设置增量风格参考图：' + file.name, 'ok');
+  } catch (e) {
+    log('读取风格参考图失败：' + e.message, 'err');
+  }
+};
+$('btn-inc-style-clear').onclick = () => {
+  state.incremental.styleBase64 = null;
+  state.incremental.styleName = '';
+  renderIncrementStyle();
+  saveTaskState();
+};
+$('btn-inc-control').onclick = () => $('inc-control-file').click();
+$('inc-control-file').onchange = async event => {
+  const file = (event.target.files || [])[0];
+  event.target.value = '';
+  if (!file) return;
+  if (!file.type.startsWith('image/')) {
+    log('控件参考需要图片文件', 'err');
+    return;
+  }
+  try {
+    state.incremental.controlRefBase64 = await fileToBase64(file);
+    state.incremental.controlRefName = file.name;
+    renderIncrementStyle();
+    saveTaskState();
+    log('已设置控件参考图：' + file.name, 'ok');
+  } catch (e) {
+    log('读取控件参考图失败：' + e.message, 'err');
+  }
+};
+$('btn-inc-control-pick').onclick = async () => {
+  try {
+    const selection = await callPlugin('get-selection');
+    const node = selection && selection.node;
+    if (!node) throw new Error('请先在画布选中一个按钮/开关图层');
+    const res = await callPlugin('export-selection', { nodeId: node.id });
+    if (!res || !res.base64) throw new Error('导出选中图层失败');
+    state.incremental.controlRefBase64 = res.base64;
+    state.incremental.controlRefName = node.name || '画布图层';
+    renderIncrementStyle();
+    saveTaskState();
+    log('已用画布图层作控件参考：' + (node.name || ''), 'ok');
+  } catch (e) {
+    log('取控件参考失败：' + e.message, 'err');
+  }
+};
+$('btn-inc-control-clear').onclick = () => {
+  state.incremental.controlRefBase64 = null;
+  state.incremental.controlRefName = '';
+  renderIncrementStyle();
+  saveTaskState();
+};
+$('btn-inc-generate').onclick = async () => {
+  if (incrementBusy) return;
+  incrementBusy = true;
+  incrementAbort = false;
+  renderIncrementPanel();
+  try {
+    await generateIncrementAssets();
+  } catch (e) {
+    log('生成状态图失败：' + e.message, 'err');
+  }
+  incrementBusy = false;
+  incrementAbort = false;
+  renderIncrementPanel();
+  saveTaskState();
+};
+$('btn-inc-stop').onclick = () => {
+  if (!incrementBusy) return;
+  incrementAbort = true;
+  log('收到停止信号，当前 patch 完成后停止…', 'warn');
+  $('btn-inc-stop').disabled = true;
+};
+$('btn-inc-apply').onclick = async () => {
+  if (incrementBusy) return;
+  incrementBusy = true;
+  incrementAbort = false;
+  renderIncrementPanel();
+  try {
+    await applyIncrementPatches();
+  } catch (e) {
+    log('回填增量失败：' + e.message, 'err');
+  }
+  incrementBusy = false;
+  incrementAbort = false;
+  renderIncrementPanel();
+};
+$('inc-list').addEventListener('input', event => {
+  const card = event.target.closest('.inc-card');
+  if (!card) return;
+  const patch = state.incremental.patches.find(entry => entry.id === card.dataset.id);
+  if (!patch) return;
+  const field = event.target.dataset.field;
+  if (field === 'label') patch.label = event.target.value;
+  if (field === 'notes') {
+    patch.notes = event.target.value;
+    patch.assets = {};
+    patch.status = '补充说明已改，需重新生成';
+    updateIncrementResult();
+  }
+  if (field === 'states') {
+    patch.states = event.target.value.split(/[,，]/).map(value => value.trim()).filter(Boolean);
+    patch.assets = {};
+    patch.status = '状态已改，需重新生成';
+    updateIncrementResult();
+  }
+  if (field === 'options') {
+    patch.options = event.target.value.split(/[,，、]/).map(value => value.trim()).filter(Boolean);
+    const isOptionGroup = patch.kind === 'radio' || patch.kind === 'tabs';
+    if (isOptionGroup && (patch.source === 'box' || patch.items.length !== patch.options.length)) {
+      layoutIncrementOptionItems(patch);
+    } else {
+      patch.items = patch.options.map((name, index) => ({
+        name,
+        rect: patch.items[index] ? patch.items[index].rect : patch.region
+      }));
+    }
+  }
+  saveTaskState();
+});
+$('inc-list').addEventListener('change', event => {
+  if (event.target.dataset.field !== 'kind') return;
+  const card = event.target.closest('.inc-card');
+  if (!card) return;
+  const patch = state.incremental.patches.find(entry => entry.id === card.dataset.id);
+  if (!patch) return;
+  const kind = event.target.value;
+  if (!INC_KINDS[kind]) return;
+  patch.kind = kind;
+  patch.states = INC_KINDS[kind].states.slice();
+  patch.assets = {};
+  patch.status = '控件形态已改，需重新生成';
+  if (kind === 'radio' || kind === 'tabs') {
+    if (!patch.options.length) {
+      patch.options = ['选项1', '选项2', '选项3'];
+    }
+    if (patch.source === 'box' || patch.items.length !== patch.options.length) {
+      layoutIncrementOptionItems(patch);
+    }
+  }
+  renderIncrementPanel();
+  saveTaskState();
+});
+$('inc-list').addEventListener('click', event => {
+  if (event.target.dataset.act !== 'del') return;
+  const card = event.target.closest('.inc-card');
+  if (!card) return;
+  state.incremental.patches = state.incremental.patches.filter(entry => entry.id !== card.dataset.id);
+  renderIncrementPanel();
+  saveTaskState();
+});
+
 // ============ 任务恢复：改插件或重开面板后接着上次进度 ============
 async function restoreTaskState() {
   try {
@@ -5109,6 +6438,9 @@ async function restoreTaskState() {
       : null);
     state.assets = Array.isArray(task.assets) ? task.assets : [];
     state.layerSplits = Array.isArray(task.layerSplits) ? task.layerSplits : [];
+    state.incremental = task.incremental && Array.isArray(task.incremental.patches)
+      ? task.incremental
+      : { baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0, baseBase64: null, origin: null, states: [], patches: [], styleBase64: null, styleName: '', controlRefBase64: null, controlRefName: '' };
     state.loadedFromSlim = usedSlimFallback && !state.assets.length;
     state.slimWarned = false;
     state.maskBase64 = task.maskBase64 || null;
@@ -5161,6 +6493,7 @@ async function restoreTaskState() {
     if (restoredStep >= 3) prepareSpriteWorkspace();
     if (restoredStep >= 4) prepareBackgroundWorkspace();
     if (restoredStep >= 5) prepareImportWorkspace();
+    if (restoredStep >= 6) renderIncrementPanel();
     const detail = state.analysis
       ? `，${state.analysis.components.length} 个部件、已生成 ${done}/${unique} 个独立部件`
       : '';
@@ -5174,7 +6507,10 @@ async function initialize() {
   logToFile('info', `===== 插件会话开始 ${new Date().toLocaleString('zh-CN', { hour12: false })} =====`);
   // clientStorage 请求按顺序执行，避免旧版 pending 按消息类型覆盖回调。
   await loadSettings();
+  await initProjects();
   await restoreTaskState();
+  setMode('flow');
+  renderProjectBar();
   logToFile('info', '===== 插件会话就绪 =====');
 }
 const initialization = initialize();

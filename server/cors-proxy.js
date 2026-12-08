@@ -13,7 +13,9 @@ const UPSTREAM = 'http://127.0.0.1:8083';
 const SANSI_UPSTREAM = 'https://sss.token6688.com';
 const LISTEN_PORT = 8084;
 // 任务文件（含 base64 图片）不能放进 Figma clientStorage：那里只有 5MB 配额。
+// 多项目：每个项目一个任务文件 + 一个 meta 文件；无 project 参数时仍走旧文件。
 const TASK_FILE = path.join(__dirname, 'data', 'guf-task.json');
+const PROJECTS_DIR = path.join(__dirname, 'data', 'projects');
 const MAX_TASK_BODY = 80 * 1024 * 1024;
 // 插件日志：面板窗口很小，所有 log() 同时追加到这里，方便外部直接读取。
 const LOG_FILE = path.join(__dirname, 'data', 'guf.log');
@@ -40,9 +42,93 @@ const CORS = {
 };
 
 // 本地任务文件：GET 读、PUT 覆盖写；不转发到上游。
-function handleTask(req, res) {
+function safeProjectId(id) {
+  return /^[a-z0-9_-]{1,64}$/i.test(String(id || ''));
+}
+function projectTaskFile(id) {
+  return path.join(PROJECTS_DIR, id + '.json');
+}
+function projectMetaFile(id) {
+  return path.join(PROJECTS_DIR, id + '.meta.json');
+}
+function readProjectMetas(callback) {
+  fs.mkdir(PROJECTS_DIR, { recursive: true }, (mkdirErr) => {
+    if (mkdirErr) return callback(mkdirErr, []);
+    fs.readdir(PROJECTS_DIR, (err, files) => {
+      if (err) return callback(err, []);
+      const metas = (files || []).filter(name => name.endsWith('.meta.json'));
+      if (!metas.length) return callback(null, []);
+      let pending = metas.length;
+      const list = [];
+      metas.forEach(name => {
+        fs.readFile(path.join(PROJECTS_DIR, name), 'utf8', (readErr, text) => {
+          if (!readErr && text) {
+            try { list.push(JSON.parse(text)); } catch (e) { /* 跳过损坏的 meta */ }
+          }
+          if (--pending === 0) {
+            list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+            callback(null, list);
+          }
+        });
+      });
+    });
+  });
+}
+function handleProjects(req, res, url) {
   if (req.method === 'GET') {
-    fs.readFile(TASK_FILE, (err, buf) => {
+    readProjectMetas((err, list) => {
+      res.writeHead(err ? 500 : 200, { ...CORS, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(err ? { ok: false, error: err.message } : { ok: true, projects: list }));
+    });
+    return;
+  }
+  if (req.method === 'POST') {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch (e) { body = {}; }
+      const id = safeProjectId(body.id) ? String(body.id) : Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      const name = String(body.name || '未命名项目').slice(0, 40);
+      const meta = { id, name, updatedAt: Date.now() };
+      fs.mkdir(PROJECTS_DIR, { recursive: true }, (mkdirErr) => {
+        if (mkdirErr) {
+          res.writeHead(500, { ...CORS, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: mkdirErr.message }));
+          return;
+        }
+        fs.writeFile(projectMetaFile(id), JSON.stringify(meta), (writeErr) => {
+          res.writeHead(writeErr ? 500 : 200, { ...CORS, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(writeErr ? { ok: false, error: writeErr.message } : { ok: true, project: meta }));
+        });
+      });
+    });
+    return;
+  }
+  if (req.method === 'DELETE') {
+    const id = url.searchParams.get('id');
+    if (!safeProjectId(id)) {
+      res.writeHead(400, { ...CORS, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: '项目 id 不合法' }));
+      return;
+    }
+    fs.rm(projectTaskFile(id), { force: true }, () => {
+      fs.rm(projectMetaFile(id), { force: true }, (err) => {
+        res.writeHead(err ? 500 : 200, { ...CORS, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(err ? { ok: false, error: err.message } : { ok: true }));
+      });
+    });
+    return;
+  }
+  res.writeHead(405, CORS);
+  res.end();
+}
+
+function handleTask(req, res, url) {
+  const projectId = url && url.searchParams.get('project');
+  const file = safeProjectId(projectId) ? projectTaskFile(projectId) : TASK_FILE;
+  if (req.method === 'GET') {
+    fs.readFile(file, (err, buf) => {
       res.writeHead(200, { ...CORS, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(err ? 'null' : buf);
     });
@@ -66,17 +152,28 @@ function handleTask(req, res) {
     });
     req.on('end', () => {
       if (aborted) return;
-      fs.mkdir(path.dirname(TASK_FILE), { recursive: true }, (mkdirErr) => {
+      fs.mkdir(path.dirname(file), { recursive: true }, (mkdirErr) => {
         if (mkdirErr) {
           res.writeHead(500, { ...CORS, 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: mkdirErr.message }));
           return;
         }
-        fs.writeFile(TASK_FILE, Buffer.concat(chunks), (writeErr) => {
+        fs.writeFile(file, Buffer.concat(chunks), (writeErr) => {
           if (writeErr) {
             res.writeHead(500, { ...CORS, 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: writeErr.message }));
             return;
+          }
+          // 顺手刷新项目 meta 的更新时间
+          if (safeProjectId(projectId)) {
+            fs.readFile(projectMetaFile(projectId), 'utf8', (metaErr, text) => {
+              let meta = { id: projectId, name: projectId };
+              if (!metaErr && text) {
+                try { meta = JSON.parse(text); } catch (e) { /* 用默认 meta */ }
+              }
+              meta.updatedAt = Date.now();
+              fs.writeFile(projectMetaFile(projectId), JSON.stringify(meta), () => {});
+            });
           }
           res.writeHead(200, { ...CORS, 'Content-Type': 'application/json' });
           res.end('{"ok":true}');
@@ -223,9 +320,14 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  const pathname = req.url.split('?')[0];
+  const requestUrl = new URL(req.url, 'http://localhost');
+  const pathname = requestUrl.pathname;
   if (pathname === '/guf/task') {
-    handleTask(req, res);
+    handleTask(req, res, requestUrl);
+    return;
+  }
+  if (pathname === '/guf/projects') {
+    handleProjects(req, res, requestUrl);
     return;
   }
   if (pathname === '/guf/log') {
