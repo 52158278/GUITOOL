@@ -271,6 +271,21 @@ function incrementLocalPos(node, root) {
   };
 }
 
+// 在 copy 树里按名称查找节点（递归，排除 root 自身）。
+// 回填时用 clone 后节点的实时绝对坐标定位，避免扫描缓存坐标与 clone/detachAutoLayout 后布局失配。
+function findNodeByName(root, name) {
+  if (!root || !name) return null;
+  const stack = [root];
+  while (stack.length) {
+    const n = stack.pop();
+    if (n !== root && n.name === name) return n;
+    if ('children' in n && n.children) {
+      for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+    }
+  }
+  return null;
+}
+
 function hideNodesInIncrementRegion(root, region) {
   const x0 = region.x, y0 = region.y;
   const x1 = region.x + region.w, y1 = region.y + region.h;
@@ -365,7 +380,7 @@ async function applyIncrementPatches(msg) {
     }
   }
   // 只回填 1 帧：状态图叠在控件的同一位置，默认态可见、其余隐藏，由设计师自行切换。
-  // 单选/页签的选项本身并排摆放，因此每个选项只放默认态，不再额外叠状态图。
+  // 单选/页签：每个选项位置都叠放全部状态图，首个选项默认显示选中态，其余显示默认态。
   const hasAnyAsset = (msg.patches || []).some(patch => Object.keys(patch.assets || {}).length);
   if (!hasAnyAsset) throw new Error('没有可回填的状态图，请先生成');
 
@@ -387,7 +402,34 @@ async function applyIncrementPatches(msg) {
     const assets = patch.assets || {};
     const stateNames = (patch.states || []).filter(name => assets[name]);
     if (!stateNames.length) continue;
-    const region = patch.region;
+    // 优先用 copy 里实时节点的绝对坐标定位（clone + detachAutoLayout 后布局可能微变），
+    // 参考 figma-ps-bridge：用 absoluteTransform 换算到父容器，不依赖扫描时缓存的相对坐标。
+    let region = patch.region;
+    let items = patch.items || [];
+    const markerNode = findNodeByName(copy, patch.nodeName);
+    if (markerNode) {
+      const mPos = incrementLocalPos(markerNode, copy);
+      if (patch.kind === 'radio' || patch.kind === 'tabs') {
+        region = { x: mPos.x, y: mPos.y, w: markerNode.width, h: markerNode.height };
+        const liveKids = (markerNode.children || [])
+          .filter(k => !/^\s*@state\b/i.test(k.name));
+        if (liveKids.length === items.length && items.length) {
+          items = liveKids.map((kid, i) => {
+            const kPos = incrementLocalPos(kid, copy);
+            return {
+              name: items[i] ? items[i].name : kid.name,
+              rect: { x: kPos.x, y: kPos.y, w: kid.width, h: kid.height }
+            };
+          });
+        }
+      } else if (items.length <= 1) {
+        // 单位置：用实时坐标（解决 clone + detachAutoLayout 后的布局微变）
+        region = { x: mPos.x, y: mPos.y, w: markerNode.width, h: markerNode.height };
+        items = [{ name: patch.label, rect: { x: mPos.x, y: mPos.y, w: markerNode.width, h: markerNode.height } }];
+      }
+      // 多位置（AI 识别的同款格子组）：保留 patch.region（合并 bbox，用于隐藏所有原节点）
+      // 和 patch.items（各成员的精确扫描坐标），不被单个 marker 节点覆盖。
+    }
     hiddenNodes += hideNodesInIncrementRegion(copy, region);
     const container = figma.createFrame();
     container.name = '增量 ' + (patch.label || patch.kind);
@@ -399,17 +441,23 @@ async function applyIncrementPatches(msg) {
     container.y = region.y;
     const defaultState = assets[patch.defaultState] ? patch.defaultState : stateNames[0];
     const isOptionGroup = patch.kind === 'radio' || patch.kind === 'tabs';
-    const items = patch.items || [];
     if (isOptionGroup) {
-      // 每个选项只放默认态；选中态由设计师自行做组件变体/替换
-      for (const item of items) {
-        const asset = assets[defaultState];
-        if (!asset) continue;
-        const imageNode = createImageNode(asset.base64, '默认', 0, 0, item.rect.w, item.rect.h);
-        container.appendChild(imageNode);
-        imageNode.x = item.rect.x - region.x;
-        imageNode.y = item.rect.y - region.y;
-        nodes++;
+      // 每个选项位置都叠放全部状态图：首个选项默认显示选中态（如 selected），其余显示默认态；
+      // 设计师在图层面板切换可见性，即可把烧红态换到任意选项。
+      const activeState = stateNames.find(name => name !== defaultState) || defaultState;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const visibleState = i === 0 ? activeState : defaultState;
+        for (const stateName of stateNames) {
+          const asset = assets[stateName];
+          if (!asset) continue;
+          const imageNode = createImageNode(asset.base64, stateName, 0, 0, item.rect.w, item.rect.h);
+          container.appendChild(imageNode);
+          imageNode.x = item.rect.x - region.x;
+          imageNode.y = item.rect.y - region.y;
+          imageNode.visible = stateName === visibleState;
+          nodes++;
+        }
         const label = await createIncrementLabel(patch, item, region);
         if (label) {
           container.appendChild(label);
@@ -420,28 +468,35 @@ async function applyIncrementPatches(msg) {
       }
       continue;
     }
-    const item = items[0] || { name: patch.label, rect: region };
-    for (const stateName of stateNames) {
-      const imageNode = createImageNode(
-        assets[stateName].base64, stateName, 0, 0, item.rect.w, item.rect.h
-      );
-      container.appendChild(imageNode);
-      imageNode.x = item.rect.x - region.x;
-      imageNode.y = item.rect.y - region.y;
-      imageNode.visible = stateName === defaultState;
-      nodes++;
-    }
-    const label = await createIncrementLabel(patch, item, region);
-    if (label) {
-      container.appendChild(label);
-      if (patch.kind === 'toggle') {
-        label.x = item.rect.x - region.x + item.rect.w + 8;
-        label.y = item.rect.y - region.y + (item.rect.h - label.height) / 2;
-      } else {
-        label.x = item.rect.x - region.x + (item.rect.w - label.width) / 2;
-        label.y = item.rect.y - region.y + (item.rect.h - label.height) / 2;
+    // 非选项组：遍历所有 item，每个位置叠放全部状态图（首张可见=defaultState）。
+    // 多成员时（AI 识别的同款格子组）同一张图复用到所有位置。
+    const listItems = items.length ? items : [{ name: patch.label, rect: region }];
+    for (let i = 0; i < listItems.length; i++) {
+      const item = listItems[i];
+      for (const stateName of stateNames) {
+        const asset = assets[stateName];
+        if (!asset) continue;
+        const imageNode = createImageNode(asset.base64, stateName, 0, 0, item.rect.w, item.rect.h);
+        container.appendChild(imageNode);
+        imageNode.x = item.rect.x - region.x;
+        imageNode.y = item.rect.y - region.y;
+        imageNode.visible = stateName === defaultState;
+        nodes++;
       }
-      nodes++;
+      if (i === 0) {
+        const label = await createIncrementLabel(patch, item, region);
+        if (label) {
+          container.appendChild(label);
+          if (patch.kind === 'toggle') {
+            label.x = item.rect.x - region.x + item.rect.w + 8;
+            label.y = item.rect.y - region.y + (item.rect.h - label.height) / 2;
+          } else {
+            label.x = item.rect.x - region.x + (item.rect.w - label.width) / 2;
+            label.y = item.rect.y - region.y + (item.rect.h - label.height) / 2;
+          }
+          nodes++;
+        }
+      }
     }
   }
   created.push({ id: copy.id, name: copy.name });

@@ -375,6 +375,11 @@
       <b>@icon</b> 图标 · <b>@track</b> 空轨道 · <b>@barfill</b> 填充条。
       背景/底板/边框/标题会满铺整格，边框与徽章中间保持透明。
     </div>
+    <div class="row" style="margin-top:6px">
+      <input id="inc-ai-direction" placeholder="AI 识别方向（可选）：例「图中是背包物品栏格子，不同颜色代表不同品质等级；带蓝/红框的是选中/高亮状态」" style="flex:1">
+      <button id="btn-inc-ai" class="ghost" disabled>AI 识别建议</button>
+    </div>
+    <div class="muted">先扫描基线，再点「AI 识别建议」：大模型看图+你的方向提示，自动填好控件分类、状态和中文补充说明（可改），确认后再生成。不调用就纯手动。</div>
     <div class="row" style="margin-top:4px">
       <button id="btn-inc-style" class="ghost" style="flex:1">风格参考：未选择（会用基线灰块）</button>
       <button id="btn-inc-style-clear" class="ghost" disabled>×</button>
@@ -5704,8 +5709,168 @@ function renderIncrementStyle() {
   $('btn-inc-control-clear').disabled = !inc.controlRefBase64;
 }
 
+// 容错取节点主填充色（fills 是 hex 数组或类型字符串）
+function incrementNodeFill(node) {
+  const fills = node && node.fills;
+  if (Array.isArray(fills)) {
+    for (const f of fills) {
+      if (typeof f === 'string' && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})/.test(f)) return f.split('@')[0];
+    }
+  }
+  return '';
+}
+
+// 把基线图层树扁平化成带编号的节点清单，供 AI 识别引用（编号从 1 开始）
+function flattenIncrementStructure(node, out, counter) {
+  if (!node) return;
+  const w = Number(node.w) || 0, h = Number(node.h) || 0;
+  const isContainer = node.type === 'FRAME' || node.type === 'COMPONENT' || node.type === 'INSTANCE' || node.type === 'GROUP';
+  const isShape = node.type === 'RECTANGLE' || node.type === 'ELLIPSE' || node.type === 'POLYGON' ||
+    node.type === 'STAR' || node.type === 'VECTOR' || node.type === 'TEXT';
+  if ((isContainer || isShape) && w >= 3 && h >= 3 && !node.hidden) {
+    counter.val++;
+    out.push({
+      index: counter.val,
+      name: String(node.name || '').slice(0, 40),
+      type: node.type,
+      x: Math.round(Number(node.x) || 0),
+      y: Math.round(Number(node.y) || 0),
+      w: Math.round(w),
+      h: Math.round(h),
+      fill: incrementNodeFill(node)
+    });
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) flattenIncrementStructure(child, out, counter);
+  }
+}
+
+function incrementAIUserPrompt(direction, nodes, hasStyleRef) {
+  const nodeLines = nodes.map(n =>
+    `#${n.index} ${n.name} | ${n.type} | (${n.x},${n.y}) ${n.w}x${n.h}${n.fill ? ' | fill ' + n.fill : ''}`
+  ).join('\n');
+  const styleIntro = hasStyleRef
+    ? `我会给你两张图：第一张是游戏 UI 基线图，第二张是目标风格参考图。同时给你基线图里所有图层的编号清单（编号、名称、类型、坐标、尺寸、填充色）。`
+    : `我会给你一张游戏 UI 的基线图，以及这张图里所有图层的编号清单（编号、名称、类型、坐标、尺寸、填充色）。`;
+  const styleRule = hasStyleRef
+    ? `【重要】第二张图是目标风格参考。你写 appearanceNote 时，每个控件的造型、材质、色调、发光、装饰细节都要主动对齐这张风格参考图的视觉语言，不要只凭基线图写中性描述。比如风格参考是金色华丽风，普通格也要写成金色金属质感而不是灰色。`
+    : '';
+  return `你是一名游戏 UI 拆解助手。${styleIntro}
+
+你的任务：识别图中的可复用控件/部件，把它们分组，并为每组填好分类信息。最终我会用这些信息去生成每个控件的状态图。
+
+${styleRule}
+${direction ? `【方向提示（最重要，优先按这个理解整张图）】\n${direction}\n` : ''}【节点清单】（坐标和尺寸单位都是像素，原点在图左上角）：
+${nodeLines}
+
+【分组要求】
+1. 视觉相同、只是在画面里重复出现的控件，归为同一组（members 写所有成员的编号），只生成 1 份。
+2. 颜色或造型明显不同的（例如不同品质、不同等级），各自单独成组。
+3. 带发光边框 / 高亮 / 选中效果的，单独成组：isStateOf 写它是哪一组的状态（填该组的 label），state 写状态名（如 selected）。
+4. 每组必须填：kind（从下方选一个）、label（中文短名）、members（编号数组）、states、appearanceNote。
+5. appearanceNote 用中文写给生图模型的外观描述，要具体：材质、主色、发光、内槽、与默认态的差异等。
+6. 如果一组有明确品质色，把主色写进 qualityColor（十六进制）。
+
+可选 kind：slot 物品格 / badge 徽章 / toggle 开关 / radio 单选组 / tabs 页签 / check 复选 / btn 按钮 / input 输入框 / bg 背景 / plate 底板 / frame 边框 / title 标题栏 / ornament 装饰 / icon 图标 / track 轨道 / barfill 填充条。
+
+只输出 JSON，不要任何其它文字。格式示例：
+{
+  "groups": [
+    { "kind": "slot", "label": "普通格", "members": [1,3,5], "states": ["default"], "qualityColor": "#555555", "appearanceNote": "普通空槽：深灰金属内槽，暗色斜面边框，无发光" },
+    { "kind": "slot", "label": "品质-蓝", "members": [6], "states": ["default"], "qualityColor": "#3a5f8a", "appearanceNote": "稀有品质：蓝色金属边框，冷蓝外发光，内槽深蓝" },
+    { "kind": "slot", "label": "选中态-蓝框", "members": [8], "isStateOf": "普通格", "state": "selected", "appearanceNote": "选中状态：蓝色发光边框，比默认态更亮更暖，光晕可轻微溢出边框" }
+  ]
+}`;
+}
+
+function applyIncrementAISuggestions(data, nodes) {
+  if (!data || !Array.isArray(data.groups)) return 0;
+  const inc = state.incremental;
+  const byIndex = new Map(nodes.map(n => [n.index, n]));
+  let added = 0;
+  for (const group of data.groups) {
+    const kind = INC_KINDS[group.kind] ? group.kind : 'slot';
+    const members = (Array.isArray(group.members) ? group.members : [])
+      .map(i => byIndex.get(Number(i))).filter(Boolean);
+    if (!members.length) continue;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const m of members) {
+      minX = Math.min(minX, m.x); minY = Math.min(minY, m.y);
+      maxX = Math.max(maxX, m.x + m.w); maxY = Math.max(maxY, m.y + m.h);
+    }
+    const region = {
+      x: Math.round(minX), y: Math.round(minY),
+      w: Math.max(1, Math.round(maxX - minX)), h: Math.max(1, Math.round(maxY - minY))
+    };
+    const items = members.map(m => ({ name: (m.name || '成员').slice(0, 24), rect: { x: m.x, y: m.y, w: m.w, h: m.h } }));
+    let states = INC_KINDS[kind].states.slice();
+    if (Array.isArray(group.states) && group.states.length) {
+      if (kind === 'radio' || kind === 'tabs') states = ['default', 'selected'];
+      else states = group.states.map(s => String(s).trim()).filter(Boolean).slice(0, 6);
+    } else if (group.state) {
+      states = [String(group.state)];
+    }
+    let notes = String(group.appearanceNote || '').trim();
+    if (group.qualityColor && !notes.includes(group.qualityColor)) {
+      notes = (notes ? notes + '；' : '') + '主色 ' + String(group.qualityColor);
+    }
+    inc.patches.push({
+      id: 'inc-ai-' + Date.now().toString(36) + '-' + added,
+      kind,
+      label: String(group.label || INC_KINDS[kind].label).slice(0, 30),
+      nodeName: members[0] ? members[0].name : '',
+      source: 'ai',
+      region,
+      shape: '',
+      states,
+      options: (kind === 'radio' || kind === 'tabs') ? items.map(it => it.name) : [],
+      items,
+      assets: {},
+      notes
+    });
+    added++;
+  }
+  return added;
+}
+
+async function runIncrementAISuggest() {
+  const inc = state.incremental;
+  if (!inc.baseNodeId) throw new Error('先扫描基线');
+  if (!inc.baseBase64) throw new Error('缺少基线图，请重新扫描一次');
+  const direction = (inc.aiDirection || '').trim();
+  const counter = { val: 0 };
+  const nodes = [];
+  flattenIncrementStructure(inc.structure, nodes, counter);
+  if (!nodes.length) throw new Error('基线没有可识别的图层节点');
+  const capped = nodes.slice(0, 80);
+  const hasStyle = !!inc.styleBase64;
+  log(`正在让 ${settings.analyzeModel} 识别增量控件：${capped.length} 个候选节点${direction ? '，方向提示：' + direction : ''}${hasStyle ? '，含风格参考图' : ''}…`);
+  const content = [
+    { type: 'text', text: incrementAIUserPrompt(direction, capped, hasStyle) },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,' + inc.baseBase64 } }
+  ];
+  if (hasStyle) {
+    content.push({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + inc.styleBase64 } });
+  }
+  const raw = await API.chat(settings.analyzeModel, [{ role: 'user', content }]);
+  let data;
+  try {
+    data = extractJsonObject(raw);
+  } catch (e) {
+    log('AI 识别 JSON 解析失败，原始返回前 800 字：' + String(raw || '').slice(0, 800), 'err');
+    throw e;
+  }
+  const added = applyIncrementAISuggestions(data, capped);
+  renderIncrementPanel();
+  saveTaskState(true);
+  log(`AI 识别完成：新增 ${added} 处建议。请在下方卡片核对分类、状态和补充说明，确认后再点生成。`, 'ok');
+  if (added === 0) log('AI 没有返回可用分组，可调整方向提示后重试，或手动添加。', 'err');
+}
+
 function renderIncrementPanel() {
   const inc = state.incremental;
+  if ($('inc-ai-direction')) $('inc-ai-direction').value = inc.aiDirection || '';
+  if ($('btn-inc-ai')) $('btn-inc-ai').disabled = !inc.baseNodeId || incrementBusy;
   $('inc-base-info').textContent = inc.baseNodeId
     ? `基线：${inc.baseName}（${Math.round(inc.baseWidth)}×${Math.round(inc.baseHeight)}），扫描到 ${inc.patches.length} 处增量`
     : '先选中基线 Frame（建议用「可编辑还原」生成的 Frame），再点扫描。';
@@ -5760,7 +5925,7 @@ function updateIncrementResult() {
   const inc = state.incremental;
   const done = inc.patches.filter(patch => Object.keys(patch.assets || {}).length).length;
   $('inc-result').textContent = inc.patches.length
-    ? `已生成 ${done}/${inc.patches.length} 处状态图；回填只生成 1 个 Frame，状态图叠在控件同一位置（默认态可见，单选组只放默认态）。`
+    ? `已生成 ${done}/${inc.patches.length} 处状态图；回填只生成 1 个 Frame，状态图叠在控件同一位置（单选组首项默认显示选中态，可在图层面板切换）。`
     : '';
   $('btn-inc-apply').disabled = incrementBusy || !done;
 }
@@ -5781,6 +5946,8 @@ async function scanIncrementBase() {
   inc.baseHeight = exported.height;
   inc.baseBase64 = exported.base64;
   inc.origin = exported.origin;
+  inc.structure = exported.structure || null;
+  if (typeof inc.aiDirection !== 'string') inc.aiDirection = '';
   inc.patches = [];
   inc.states = [];
   collectIncrementPatches(exported.structure, inc.patches, 0);
@@ -6204,7 +6371,7 @@ async function applyIncrementPatches() {
       assets: patch.assets
     }))
   });
-  log(`已回填增量：${res.frames} 个结果 Frame，图片 ${res.nodes} 个（同位置叠放，默认态可见），` +
+  log(`已回填增量：${res.frames} 个结果 Frame，图片 ${res.nodes} 个（同位置叠放；单选组首项默认显示选中态，其余默认态可见），` +
       `隐藏旧节点 ${res.hiddenNodes || 0} 个，替换旧结果 ${res.removed || 0} 个。` +
       `结果在「${res.resultFrameName || '增量结果'}」里。`, 'ok');
   saveTaskState(true);
@@ -6225,6 +6392,21 @@ $('btn-inc-scan').onclick = async () => {
   incrementBusy = false;
   renderIncrementPanel();
 };
+$('btn-inc-ai').onclick = async () => {
+  if (incrementBusy) return;
+  incrementBusy = true;
+  renderIncrementPanel();
+  try {
+    await runIncrementAISuggest();
+  } catch (e) {
+    log('AI 识别失败：' + e.message, 'err');
+  }
+  incrementBusy = false;
+  renderIncrementPanel();
+};
+$('inc-ai-direction').addEventListener('input', () => {
+  state.incremental.aiDirection = $('inc-ai-direction').value;
+});
 $('btn-inc-add').onclick = async () => {
   try {
     await addManualIncrementPatch();
