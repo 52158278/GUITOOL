@@ -195,6 +195,7 @@ function serializeNode(node, rootX, rootY, depth, budget) {
   if (!node || budget.count > 300) return null;
   budget.count++;
   const item = {
+    id: node.id,
     type: node.type,
     name: node.name,
     x: Math.round((node.absoluteTransform[0][2] - rootX) * 10) / 10,
@@ -345,32 +346,47 @@ async function applyIncrementPatches(msg) {
   if (base.getPluginData && base.getPluginData('guf:incrementOf')) {
     throw new Error('基线是插件回填产物，请重新选中原始 Frame 扫描');
   }
+  // 基线可写（Frame/Group）→ 就地回填进基线内部；
+  // 基线是实例/形状等只读节点 → 克隆一份放到旁边回填，不让已生成结果白费。
+  const baseWritable = ('children' in base) && base.type !== 'INSTANCE';
   const created = [];
   let nodes = 0;
   let hiddenNodes = 0;
-  // 重复回填：删掉同一基线的旧结果（含旧版本散落在父级/页面顶层的副本）
+  // 重复回填：删掉同一基线的旧结果。
+  // 新结果嵌在基线内部 → 只递归搜基线子树；旧版本结果是基父/页面的顶层子节点 → 只查顶层。
+  // 绝不能递归遍历整个页面：大文件里对几千个节点同步调 getPluginData 会卡死 Figma 主线程，
+  // 表现就是鼠标长时间不可用。
   let removed = 0;
-  const cleanupParents = [figma.currentPage];
-  if (base.parent && base.parent !== figma.currentPage) cleanupParents.push(base.parent);
   const seen = new Set();
-  for (const cleanupParent of cleanupParents) {
-    for (const child of (cleanupParent.children || []).slice()) {
+  const isStale = (node) => {
+    try {
+      const stamp = node.getPluginData ? node.getPluginData('guf:incrementOf') : '';
+      if (stamp === base.id) return true;
+      const projectStamp = node.getPluginData ? node.getPluginData('guf:projectId') : '';
+      return !stamp && !!msg.projectId && projectStamp === msg.projectId
+        && typeof node.name === 'string' && node.name.indexOf(' · 增量') >= 0;
+    } catch (e) { return false; }
+  };
+  // 基线内部递归：新结果可能挂在基线里的任意父层
+  const cleanupNested = (parentNode) => {
+    for (const child of (parentNode.children || []).slice()) {
       if (seen.has(child.id)) continue;
       seen.add(child.id);
-      try {
-        const stamp = child.getPluginData ? child.getPluginData('guf:incrementOf') : '';
-        const projectStamp = child.getPluginData ? child.getPluginData('guf:projectId') : '';
-        const legacy = !stamp && msg.projectId && projectStamp === msg.projectId
-          && typeof child.name === 'string' && child.name.indexOf(' · 增量') >= 0;
-        if (stamp === base.id || legacy) {
-          child.remove();
-          removed++;
-        }
-      } catch (e) {
-        // 忽略无法删除的节点
-      }
+      if (isStale(child)) { child.remove(); removed++; continue; }
+      if ('children' in child) cleanupNested(child);
     }
-  }
+  };
+  // 顶层扫描：旧结果是基父/页面的直接子节点，不下钻
+  const cleanupTopLevel = (parentNode) => {
+    for (const child of (parentNode.children || []).slice()) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      if (isStale(child)) { child.remove(); removed++; }
+    }
+  };
+  cleanupNested(base);
+  if (base.parent) cleanupTopLevel(base.parent);
+  if (base.parent !== figma.currentPage) cleanupTopLevel(figma.currentPage);
   // 回填前校验素材，避免空图（0×0 画布）导致 createImage 报 Image type is unsupported
   for (const patch of msg.patches || []) {
     for (const [stateName, asset] of Object.entries(patch.assets || {})) {
@@ -379,68 +395,197 @@ async function applyIncrementPatches(msg) {
       }
     }
   }
-  // 只回填 1 帧：状态图叠在控件的同一位置，默认态可见、其余隐藏，由设计师自行切换。
-  // 单选/页签：每个选项位置都叠放全部状态图，首个选项默认显示选中态，其余显示默认态。
   const hasAnyAsset = (msg.patches || []).some(patch => Object.keys(patch.assets || {}).length);
   if (!hasAnyAsset) throw new Error('没有可回填的状态图，请先生成');
 
-  const baseBox = base.absoluteBoundingBox || { x: base.x, y: base.y, width: base.width, height: base.height };
-  const copy = base.clone();
-  copy.name = (msg.baseName || base.name) + ' · 增量结果';
-  const parent = base.parent || figma.currentPage;
-  parent.appendChild(copy);
-  // AutoLayout 会强制把子节点按流排列，忽略手动设置的 x/y → 必须先解绑
-  if (typeof copy.detachAutoLayout === 'function') {
-    try { copy.detachAutoLayout(); } catch (e) { /* 忽略 */ }
+  // 宿主节点：可写时就是基线本身（就地回填）；不可写时克隆一份放到基线右侧作为宿主。
+  // 坐标始终以「原基线」为根计算（克隆体尺寸/内部布局一致，region 可直接复用）。
+  let host = base;
+  let placeNextTo = false;
+  if (!baseWritable) {
+    placeNextTo = true;
+    let clone = null;
+    try { clone = base.clone(); } catch (e) { clone = null; }
+    if (clone && typeof clone.detachInstance === 'function') {
+      try { clone.detachInstance(); } catch (e) { /* 忽略 */ }
+    }
+    const cloneWritable = clone && 'children' in clone && clone.type !== 'INSTANCE';
+    if (!cloneWritable) {
+      // 基线是形状等无法承载子层的节点：建一个同尺寸空 Frame 当宿主
+      if (clone) { try { clone.remove(); } catch (e) { /* 忽略 */ } }
+      clone = figma.createFrame();
+      clone.resize(Math.max(1, Math.round(base.width)), Math.max(1, Math.round(base.height)));
+      clone.fills = [];
+      clone.clipsContent = false;
+    }
+    clone.name = (msg.baseName || base.name) + ' · 增量结果';
+    const parent = base.parent || figma.currentPage;
+    parent.appendChild(clone);
+    if (typeof clone.detachAutoLayout === 'function') {
+      try { clone.detachAutoLayout(); } catch (e) { /* 忽略 */ }
+    }
+    const box = base.absoluteBoundingBox || { x: base.x, y: base.y, width: base.width, height: base.height };
+    clone.x = box.x + box.width + 80;
+    clone.y = box.y;
+    stampProject(clone, msg);
+    clone.setPluginData('guf:incrementOf', base.id);
+    host = clone;
   }
-  copy.x = baseBox.x + baseBox.width + 80;
-  copy.y = baseBox.y;
-  stampProject(copy, msg);
-  copy.setPluginData('guf:incrementOf', base.id);
+
+  // 就地回填：结果 Frame 直接放进宿主内部，对齐原控件位置；原控件整体隐藏（不删除）。
+  const single = (msg.patches || []).length === 1;
+  const localRect = (node) => {
+    if (node === base) {
+      return { x: 0, y: 0, w: Math.max(1, Math.round(base.width)), h: Math.max(1, Math.round(base.height)) };
+    }
+    const pos = incrementLocalPos(node, base);
+    return {
+      x: Math.round(pos.x), y: Math.round(pos.y),
+      w: Math.max(1, Math.round(node.width)), h: Math.max(1, Math.round(node.height))
+    };
+  };
+  const isResultNode = (node) => {
+    try { return !!(node.getPluginData && node.getPluginData('guf:incrementOf')); } catch (e) { return false; }
+  };
 
   for (const patch of msg.patches || []) {
     const assets = patch.assets || {};
     const stateNames = (patch.states || []).filter(name => assets[name]);
     if (!stateNames.length) continue;
-    // 优先用 copy 里实时节点的绝对坐标定位（clone + detachAutoLayout 后布局可能微变），
-    // 参考 figma-ps-bridge：用 absoluteTransform 换算到父容器，不依赖扫描时缓存的相对坐标。
-    let region = patch.region;
-    let items = patch.items || [];
-    const markerNode = findNodeByName(copy, patch.nodeName);
-    if (markerNode) {
-      const mPos = incrementLocalPos(markerNode, copy);
-      if (patch.kind === 'radio' || patch.kind === 'tabs') {
-        region = { x: mPos.x, y: mPos.y, w: markerNode.width, h: markerNode.height };
-        const liveKids = (markerNode.children || [])
-          .filter(k => !/^\s*@state\b/i.test(k.name));
-        if (liveKids.length === items.length && items.length) {
-          items = liveKids.map((kid, i) => {
-            const kPos = incrementLocalPos(kid, copy);
-            return {
-              name: items[i] ? items[i].name : kid.name,
-              rect: { x: kPos.x, y: kPos.y, w: kid.width, h: kid.height }
-            };
-          });
+    // 优先用扫描时记录的节点 id 精确定位；重名图层极多，按名字找极易匹配到别处，
+    // 旧任务（没有 id）才退回按名字查找。
+    const target = (patch.nodeId && figma.getNodeById(patch.nodeId))
+      || findNodeByName(base, patch.nodeName);
+    const scanItems = Array.isArray(patch.items) ? patch.items : [];
+    let region = null;
+    let items = [];
+    let refNode = null;
+    const hideTargets = [];
+    const resolveItem = (item) => {
+      const node = (item && item.nodeId && figma.getNodeById(item.nodeId))
+        || (item && item.name ? findNodeByName(base, item.name) : null);
+      const rect = node ? localRect(node) : (item && item.rect ? {
+        x: Math.round(item.rect.x), y: Math.round(item.rect.y),
+        w: Math.max(1, Math.round(item.rect.w)), h: Math.max(1, Math.round(item.rect.h))
+      } : null);
+      return { name: (item && item.name) || (node && node.name) || patch.label, node, rect };
+    };
+    const isOptionKind = patch.kind === 'radio' || patch.kind === 'tabs';
+    if (isOptionKind && target) {
+      // 单选/页签：找到成员共同的父组（AI 可能给的是选项节点，也可能直接给组节点）
+      const memberIds = new Set(scanItems.map(entry => entry.nodeId).filter(Boolean));
+      let group = null;
+      if (scanItems.length > 1) {
+        // 多成员：AI 给的通常是各选项，往上找共同父组
+        const parentNode = target.parent;
+        if (parentNode && 'children' in parentNode) {
+          const hits = (parentNode.children || []).filter(k => memberIds.has(k.id)).length;
+          if (hits >= 2) group = parentNode;
         }
-      } else if (items.length <= 1) {
-        // 单位置：用实时坐标（解决 clone + detachAutoLayout 后的布局微变）
-        region = { x: mPos.x, y: mPos.y, w: markerNode.width, h: markerNode.height };
-        items = [{ name: patch.label, rect: { x: mPos.x, y: mPos.y, w: markerNode.width, h: markerNode.height } }];
+        if (!group && 'children' in target
+          && (target.children || []).some(k => memberIds.has(k.id))) group = target;
+      } else {
+        // 单成员：通常直接给的就是整个组（或基线本身）
+        group = target;
       }
-      // 多位置（AI 识别的同款格子组）：保留 patch.region（合并 bbox，用于隐藏所有原节点）
-      // 和 patch.items（各成员的精确扫描坐标），不被单个 marker 节点覆盖。
+      if (group) {
+        region = localRect(group);
+        refNode = group;
+        const liveKids = (group.children || [])
+          .filter(k => !/^\s*@state\b/i.test(k.name) && !isResultNode(k));
+        items = liveKids.map((kid, i) => ({
+          name: (scanItems[i] && scanItems[i].name) || kid.name,
+          rect: localRect(kid)
+        }));
+        // 基线本身就是该组时不能隐藏基线自己，改为隐藏组内子节点
+        if (group === base) hideTargets.push(...liveKids);
+        else hideTargets.push(group);
+      }
     }
-    hiddenNodes += hideNodesInIncrementRegion(copy, region);
+    if (!region) {
+      const resolved = scanItems.length
+        ? scanItems.map(resolveItem)
+        : [{ name: patch.label, node: target, rect: target ? localRect(target) : null }];
+      const valid = resolved.filter(entry => entry.rect);
+      if (valid.length === 1) {
+        region = valid[0].rect;
+        refNode = valid[0].node || null;
+        items = [{ name: valid[0].name || patch.label, rect: valid[0].rect }];
+      } else if (valid.length > 1) {
+        // 多成员（AI 识别的同款控件组）：并集包围盒，同一张图复用到每个位置
+        const x0 = Math.min(...valid.map(entry => entry.rect.x));
+        const y0 = Math.min(...valid.map(entry => entry.rect.y));
+        const x1 = Math.max(...valid.map(entry => entry.rect.x + entry.rect.w));
+        const y1 = Math.max(...valid.map(entry => entry.rect.y + entry.rect.h));
+        region = { x: x0, y: y0, w: Math.max(1, Math.round(x1 - x0)), h: Math.max(1, Math.round(y1 - y0)) };
+        items = valid.map(entry => ({ name: entry.name || patch.label, rect: entry.rect }));
+      } else if (patch.region) {
+        region = {
+          x: Math.round(patch.region.x), y: Math.round(patch.region.y),
+          w: Math.max(1, Math.round(patch.region.w)), h: Math.max(1, Math.round(patch.region.h))
+        };
+        items = [{ name: patch.label, rect: region }];
+      }
+      if (region) {
+        for (const entry of resolved) {
+          if (!entry.node) continue;
+          if (entry.node === base) hideTargets.push(...(base.children || []).filter(k => !isResultNode(k)));
+          else hideTargets.push(entry.node);
+        }
+      }
+    }
+    if (!region) continue;
+    // 按位置去重：AI 可能把同一控件的多层嵌套节点（父子层都铺满、rect 相同）归为一组，
+    // 不去重会在同一像素叠出多张一样的图。只保留位置真正不同的成员；网格多格因 x/y 不同会保留。
+    const seenRect = new Set();
+    items = items.filter(entry => {
+      if (!entry || !entry.rect) return false;
+      const key = `${Math.round(entry.rect.x)},${Math.round(entry.rect.y)},${Math.round(entry.rect.w)},${Math.round(entry.rect.h)}`;
+      if (seenRect.has(key)) return false;
+      seenRect.add(key);
+      return true;
+    });
+    if (placeNextTo) {
+      // 放旁边模式：原基线不动，在宿主副本里按区域隐藏原控件，避免重影
+      hiddenNodes += hideNodesInIncrementRegion(host, region);
+    } else {
+      // 先隐藏原控件，再建结果层；否则区域兜底隐藏会把刚建好的容器也藏掉
+      const hiddenSet = new Set();
+      for (const node of hideTargets) {
+        if (!node || node.id === base.id || hiddenSet.has(node.id)) continue;
+        try { node.visible = false; hiddenSet.add(node.id); hiddenNodes++; } catch (e) { /* 忽略 */ }
+      }
+      if (!hideTargets.length) hiddenNodes += hideNodesInIncrementRegion(base, region);
+    }
     const container = figma.createFrame();
-    container.name = '增量 ' + (patch.label || patch.kind);
+    container.name = single ? '增量结果' : '增量结果 · ' + (patch.label || patch.kind);
     container.resize(Math.max(1, Math.round(region.w)), Math.max(1, Math.round(region.h)));
     container.fills = [];
     container.clipsContent = false;
-    copy.appendChild(container);
-    container.x = region.x;
-    container.y = region.y;
+    // 就地模式能定位到原控件时，直接挂到它的父层并用它的 x/y 对齐，避免 Group 坐标换算误差；
+    // 放旁边模式统一挂到宿主副本，坐标用 region（与基线局部坐标一致）。
+    let attached = false;
+    if (!placeNextTo && refNode && refNode !== base && refNode.parent && 'children' in refNode.parent
+      && refNode.parent.type !== 'INSTANCE') {
+      try {
+        refNode.parent.appendChild(container);
+        container.x = Math.round(refNode.x);
+        container.y = Math.round(refNode.y);
+        attached = true;
+      } catch (e) {
+        attached = false;
+      }
+    }
+    if (!attached) {
+      host.appendChild(container);
+      container.x = Math.round(region.x);
+      container.y = Math.round(region.y);
+    }
+    stampProject(container, msg);
+    container.setPluginData('guf:incrementOf', base.id);
+    created.push({ id: container.id, name: container.name });
     const defaultState = assets[patch.defaultState] ? patch.defaultState : stateNames[0];
-    const isOptionGroup = patch.kind === 'radio' || patch.kind === 'tabs';
+    const isOptionGroup = isOptionKind;
     if (isOptionGroup) {
       // 每个选项位置都叠放全部状态图：首个选项默认显示选中态（如 selected），其余显示默认态；
       // 设计师在图层面板切换可见性，即可把烧红态换到任意选项。
@@ -499,22 +644,15 @@ async function applyIncrementPatches(msg) {
       }
     }
   }
-  created.push({ id: copy.id, name: copy.name });
-  figma.currentPage.selection = [copy];
-  // 自动把回填结果居中到当前 viewport，确保不会跑到画布外面找不到
-  try {
-    const vp = figma.viewport;
-    const cw = copy.width || (copy.absoluteBoundingBox ? copy.absoluteBoundingBox.width : 0);
-    const ch = copy.height || (copy.absoluteBoundingBox ? copy.absoluteBoundingBox.height : 0);
-    if (cw > 0 && ch > 0 && vp && vp.scrollBounds) {
-      copy.x = Math.round(vp.scrollBounds.x + vp.scrollBounds.width / 2 - cw / 2);
-      copy.y = Math.round(vp.scrollBounds.y + vp.scrollBounds.height / 2 - ch / 2);
-    }
-  } catch (e) { /* 忽略 viewport 异常 */ }
+  if (!created.length) throw new Error('没有可回填的状态图，请先生成');
+  const createdNodes = created.map(entry => figma.getNodeById(entry.id)).filter(Boolean);
+  figma.currentPage.selection = createdNodes;
   return {
-    frames: 1, nodes, hiddenNodes, removed,
+    frames: created.length, nodes, hiddenNodes, removed,
     names: created.map(entry => entry.name),
-    resultFrameId: copy.id, resultFrameName: copy.name
+    resultFrameId: created[0].id,
+    resultFrameName: created.length === 1 ? created[0].name : created.map(entry => entry.name).join('、'),
+    placedBeside
   };
 }
 

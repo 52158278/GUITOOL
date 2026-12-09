@@ -376,10 +376,10 @@
       背景/底板/边框/标题会满铺整格，边框与徽章中间保持透明。
     </div>
     <div class="row" style="margin-top:6px">
-      <input id="inc-ai-direction" placeholder="AI 识别方向（可选）：例「图中是背包物品栏格子，不同颜色代表不同品质等级；带蓝/红框的是选中/高亮状态」" style="flex:1">
+      <input id="inc-ai-direction" placeholder="方向（可选）：既影响 AI 识别分组，也作为最高优先级约束影响每张生成图。例「无实质材质，只要发光能量边框，不要宝石镶嵌」" style="flex:1">
       <button id="btn-inc-ai" class="ghost" disabled>AI 识别建议</button>
     </div>
-    <div class="muted">先扫描基线，再点「AI 识别建议」：大模型看图+你的方向提示，自动填好控件分类、状态和中文补充说明（可改），确认后再生成。不调用就纯手动。</div>
+    <div class="muted">先扫描基线，再点「AI 识别建议」：大模型看图+方向提示自动填控件分类（可改）。方向里的材质/光效/颜色要求也会直接约束出图，优先级高于风格参考。</div>
     <div class="row" style="margin-top:4px">
       <button id="btn-inc-style" class="ghost" style="flex:1">风格参考：未选择（会用基线灰块）</button>
       <button id="btn-inc-style-clear" class="ghost" disabled>×</button>
@@ -5669,6 +5669,7 @@ function collectIncrementPatches(node, out, depth) {
       shape: '',
       stateHint: '',
       nodeName: node.name,
+      nodeId: node.id || '',
       source: 'node',
       region,
       states: spec.states.slice(),
@@ -5680,6 +5681,7 @@ function collectIncrementPatches(node, out, depth) {
     if ((marker.kind === 'radio' || marker.kind === 'tabs') && kids.length) {
       patch.items = kids.map(kid => ({
         name: cleanIncrementName(kid.name),
+        nodeId: kid.id || '',
         rect: {
           x: Math.round(kid.x), y: Math.round(kid.y),
           w: Math.max(1, Math.round(kid.w)), h: Math.max(1, Math.round(kid.h))
@@ -5687,7 +5689,7 @@ function collectIncrementPatches(node, out, depth) {
       }));
       patch.options = patch.items.map(item => item.name);
     } else {
-      patch.items = [{ name: patch.label, rect: region }];
+      patch.items = [{ name: patch.label, nodeId: node.id || '', rect: region }];
     }
     out.push(patch);
     return; // 已标记节点内部不再当作独立补丁扫描
@@ -5731,6 +5733,7 @@ function flattenIncrementStructure(node, out, counter) {
     counter.val++;
     out.push({
       index: counter.val,
+      id: node.id || '',
       name: String(node.name || '').slice(0, 40),
       type: node.type,
       x: Math.round(Number(node.x) || 0),
@@ -5787,12 +5790,12 @@ function applyIncrementAISuggestions(data, nodes) {
   if (!data || !Array.isArray(data.groups)) return 0;
   const inc = state.incremental;
   const byIndex = new Map(nodes.map(n => [n.index, n]));
-  let added = 0;
-  for (const group of data.groups) {
+  let seq = 0;
+  const makePatch = (group) => {
     const kind = INC_KINDS[group.kind] ? group.kind : 'slot';
     const members = (Array.isArray(group.members) ? group.members : [])
       .map(i => byIndex.get(Number(i))).filter(Boolean);
-    if (!members.length) continue;
+    if (!members.length) return null;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const m of members) {
       minX = Math.min(minX, m.x); minY = Math.min(minY, m.y);
@@ -5802,7 +5805,11 @@ function applyIncrementAISuggestions(data, nodes) {
       x: Math.round(minX), y: Math.round(minY),
       w: Math.max(1, Math.round(maxX - minX)), h: Math.max(1, Math.round(maxY - minY))
     };
-    const items = members.map(m => ({ name: (m.name || '成员').slice(0, 24), rect: { x: m.x, y: m.y, w: m.w, h: m.h } }));
+    const items = members.map(m => ({
+      name: (m.name || '成员').slice(0, 24),
+      nodeId: m.id || '',
+      rect: { x: m.x, y: m.y, w: m.w, h: m.h }
+    }));
     let states = INC_KINDS[kind].states.slice();
     if (Array.isArray(group.states) && group.states.length) {
       if (kind === 'radio' || kind === 'tabs') states = ['default', 'selected'];
@@ -5814,11 +5821,12 @@ function applyIncrementAISuggestions(data, nodes) {
     if (group.qualityColor && !notes.includes(group.qualityColor)) {
       notes = (notes ? notes + '；' : '') + '主色 ' + String(group.qualityColor);
     }
-    inc.patches.push({
-      id: 'inc-ai-' + Date.now().toString(36) + '-' + added,
+    return {
+      id: 'inc-ai-' + Date.now().toString(36) + '-' + (seq++) + '-' + Math.random().toString(36).slice(2, 6),
       kind,
       label: String(group.label || INC_KINDS[kind].label).slice(0, 30),
       nodeName: members[0] ? members[0].name : '',
+      nodeId: members[0] ? (members[0].id || '') : '',
       source: 'ai',
       region,
       shape: '',
@@ -5826,11 +5834,43 @@ function applyIncrementAISuggestions(data, nodes) {
       options: (kind === 'radio' || kind === 'tabs') ? items.map(it => it.name) : [],
       items,
       assets: {},
-      notes
-    });
-    added++;
+      notes,
+      stateNotes: {}
+    };
+  };
+
+  // 第一遍：主组（不带 isStateOf）先建卡片
+  const before = inc.patches.length;
+  const variants = [];
+  for (const group of data.groups) {
+    const isStateOf = String(group.isStateOf || '').trim();
+    const stateName = String(group.state || '').trim();
+    if (isStateOf && stateName) { variants.push({ group, isStateOf, stateName }); continue; }
+    const patch = makePatch(group);
+    if (patch) inc.patches.push(patch);
   }
-  return added;
+  // 第二遍：把「选中态/高亮态」变体并入目标卡片——追加 state 并记录该状态外观描述，
+  // 生成时直接出多状态 atlas、回填时同位置叠放，不再单独占一张卡片。
+  let merged = 0;
+  for (const { group, isStateOf, stateName } of variants) {
+    const target = inc.patches.find(p => p.label === isStateOf)
+      || inc.patches.find(p => p.label && p.label.trim() === isStateOf)
+      || inc.patches.find(p => p.label && (p.label.includes(isStateOf) || isStateOf.includes(p.label)));
+    const appr = String(group.appearanceNote || '').trim();
+    if (target) {
+      if (!target.states.includes(stateName)) target.states.push(stateName);
+      if (!target.stateNotes) target.stateNotes = {};
+      if (appr) target.stateNotes[stateName] = appr;
+      target.assets = {};
+      merged++;
+    } else {
+      // 找不到目标组：不浪费识别结果，降级为独立卡片
+      const patch = makePatch(group);
+      if (patch) { patch.label = (patch.label + '（' + stateName + '）').slice(0, 30); inc.patches.push(patch); }
+    }
+  }
+  if (merged) log(`已把 ${merged} 个状态变体自动并入对应控件（isStateOf），生成时会出多状态图。`, 'ok');
+  return inc.patches.length - before;
 }
 
 async function runIncrementAISuggest() {
@@ -5911,6 +5951,13 @@ function renderIncrementPanel() {
         <span class="muted" style="flex:0 0 52px">补充说明</span>
         <input data-field="notes" value="${incEsc(patch.notes || '')}" placeholder="可选：任何补充要求都行——轮廓形状、状态差异、风格自由度、特殊效果……都可以写" style="flex:1">
       </div>
+      ${(patch.states.length > 1 || (patch.stateNotes && Object.keys(patch.stateNotes).length)) ? `<div style="margin:4px 0 0">
+        <div class="muted" style="margin-bottom:2px">逐状态外观（可改，优先级高于补充说明）</div>
+        ${patch.states.map(s => `<div class="row" style="margin:2px 0">
+          <span class="muted" style="flex:0 0 52px">${incEsc(s)}</span>
+          <input data-field="stateNote" data-state="${incEsc(s)}" value="${incEsc((patch.stateNotes||{})[s]||'')}" placeholder="该状态的外观描述，留空则用补充说明" style="flex:1">
+        </div>`).join('')}
+      </div>` : ''}
       <div class="muted">${assetKeys.length
         ? '状态图：' + assetKeys.map(state => `${incEsc(state)} ${patch.assets[state].rect.w}×${patch.assets[state].rect.h}`).join('，')
         : '尚未生成状态图'}</div>
@@ -5925,7 +5972,7 @@ function updateIncrementResult() {
   const inc = state.incremental;
   const done = inc.patches.filter(patch => Object.keys(patch.assets || {}).length).length;
   $('inc-result').textContent = inc.patches.length
-    ? `已生成 ${done}/${inc.patches.length} 处状态图；回填只生成 1 个 Frame，状态图叠在控件同一位置（单选组首项默认显示选中态，可在图层面板切换）。`
+    ? `已生成 ${done}/${inc.patches.length} 处状态图；回填会把「增量结果」放进基线内部、对齐原控件位置，原控件隐藏（可在图层面板恢复）。单选组首项默认显示选中态。`
     : '';
   $('btn-inc-apply').disabled = incrementBusy || !done;
 }
@@ -6135,15 +6182,26 @@ function trimAlphaBBox(canvas) {
   return { canvas: out, x: xmin, y: ymin };
 }
 
-function incrementAtlasPrompt(patch, states, output, styleSource, hasControlRef) {
+function incrementAtlasPrompt(patch, states, output, styleSource, hasControlRef, globalDirection) {
   // 兼容旧数据：优先 notes；否则把旧 shape/stateHint 拼起来
   const notesRaw = String(patch.notes || '').trim()
     || [patch.shape, patch.stateHint].map(s => String(s || '').trim()).filter(Boolean).join('；');
-  // 如果 notes 里有中文比喻 → 提示模型自行翻译成具体的英文材质/物理词
-  const notes = notesRaw
-    ? (hasCnChars(notesRaw)
-        ? `${notesRaw}\n(Translate this into concrete English material/physical terms in your mind before drawing — e.g. "red-hot iron edge", "thermal emissive rim", "cherry-red corona", "cool gunmetal gray".)`
-        : notesRaw)
+  // 「方向」既参与识别分组，也作为全局约束进入每张生图（用户预期方向能影响出图）
+  const dirRaw = String(globalDirection || '').trim();
+  const translateTail = (s) => hasCnChars(s)
+    ? `${s}\n(Translate this into concrete English material/physical terms in your mind before drawing — e.g. "red-hot iron edge", "thermal emissive rim", "cherry-red corona", "cool gunmetal gray".)`
+    : s;
+  const notes = notesRaw ? translateTail(notesRaw) : '';
+  // 方向原文不做语义识别，整段作为最高优先级约束交给模型自行理解（通用性更宽）
+  const direction = dirRaw ? translateTail(dirRaw) : '';
+  // 逐状态外观描述（来自 AI 合并的 isStateOf 或用户编辑），明确告诉模型每个 cell 长什么样
+  const sn = patch.stateNotes || {};
+  const perStateLines = states.map(s => {
+    const d = String(sn[s] || '').trim();
+    return d ? `- ${s}: ${translateTail(d)}` : '';
+  }).filter(Boolean);
+  const perState = perStateLines.length
+    ? `PER-STATE APPEARANCE — each cell must match its own state's description below (HIGHEST PRIORITY for how that cell looks; overrides the default SUPPLEMENTARY NOTES for that cell):\n${perStateLines.join('\n')}`
     : '';
 
   return `
@@ -6154,9 +6212,9 @@ Images:
 - Image 2: ${styleSource === 'base'
     ? 'the full existing UI of the same game, used ONLY for palette, materials, lighting and ornament language.'
     : 'art-direction reference of the same game: palette, metal trim, bevels, ornament language, light direction, level of detail.'}${hasControlRef ? `
-- Image 3: a real existing control of the same role from this game. Its OUTER SHAPE, frame construction and trim are the primary source of truth. Reuse them, only re-fit to Image 1's footprint.` : ''}
+- Image 3: a real existing control of the same role from this game. Its OUTER SHAPE and silhouette are the primary source of truth — reuse them, only re-fit to Image 1's footprint. Its materials, trim, gems and ornaments are reference only; SUPPLEMENTARY NOTES / GLOBAL DIRECTION decide whether to keep, simplify or remove them.` : ''}
 
-TASK: ${INC_STATIC_KINDS.has(patch.kind)
+TASK: ${states.length <= 1
     ? `draw exactly ONE game-UI part (${INC_KINDS[patch.kind].label}) in a single cell, on a flat SOLID #00FF00 background.`
     : `draw that ONE control in ${states.length} states, in a single horizontal row of ${states.length} equal cells (left to right), on a flat SOLID #00FF00 background.`}
 
@@ -6168,16 +6226,21 @@ ${notes}
 - Interpret them reasonably: "keep the same visual language as Image 2" and "don't copy Image 2 exactly" are NOT contradictory — they mean match the genre, tone, material vocabulary and complexity level, but feel free to vary the details.
 - Outer silhouette (rule 1) and rim size (rule 3b) still cannot change — only appearance/material/glow/color-temperature/fill/highlight can be changed.
 - For interactive controls (multi-state): make the selected / highlighted state UNMISTAKABLE from default at a glance — do not produce two cells that look almost identical.` : ''}
+${direction ? `GLOBAL ARTIST DIRECTION — HIGHEST PRIORITY, applies to every cell:
+${direction}
+- This entire text is an explicit requirement from the artist. Satisfy it fully: every statement about materials, transparency, glow, ornaments, gems, color, style level or mood is a HARD OVERRIDE of STYLE LOCK and of the reference images' decoration.
+- Only the outer silhouette (rule 1), rim size (rule 3b) and shared cell geometry are not overridable by this text.` : ''}
+${perState ? `\n${perState}` : ''}
 
-HARD RULES (all must hold, but SUPPLEMENTARY NOTES above override any detail that conflicts):
+HARD RULES (all must hold, but SUPPLEMENTARY NOTES / GLOBAL DIRECTION / PER-STATE APPEARANCE above override any detail that conflicts):
 1. SILHOUETTE LOCK: the outer contour must match the visible blockout silhouette in Image 1 — same bounding box, same edge geometry, same corner radii. If the blockout is a rounded rectangle it must stay one; if it is another shape, keep that shape. Never exceed the footprint.
 2. FORBIDDEN SHAPES: ${INC_STATIC_KINDS.has(patch.kind)
     ? 'follow PART STRUCTURE and Image 1 exactly; do not add extra silhouettes, floating ornaments or a second nested frame.'
     : 'never turn the control into a circle, pill, capsule, shield, diamond, badge, medallion, gem or knob unless that exact shape is visible in Image 1.'}
 3. GEOMETRY LOCK: all cells share identical size, scale, rotation and outer contour. Do not move or resize the control between cells.
 3b. STATE SIZE LOCK: the rim / outer contour must keep the exact same visual size in every state — never larger or smaller between states. Glow may bleed slightly outside the rim, but the body itself must not change size.
-4. STATE LOCK: the appearance difference between states — ${INC_STATE_HINT[patch.kind] || 'highlighted vs normal'}. If SUPPLEMENTARY NOTES is present, it fully defines how states differ; otherwise follow this default.
-5. STYLE LOCK: match the visual language of Image 2${hasControlRef ? ' and Image 3' : ''} — same genre, same palette range, same material vocabulary, same light direction, same level of detail. But you do NOT need to copy any specific frame construction, trim pattern, or detail exactly. Artistic freedom within the genre is encouraged.${hasControlRef ? '' : `
+4. STATE LOCK: the appearance difference between states — ${INC_STATE_HINT[patch.kind] || 'highlighted vs normal'}. If SUPPLEMENTARY NOTES or PER-STATE APPEARANCE is present, they fully define how states differ (PER-STATE APPEARANCE wins for its specific cell); otherwise follow this default.
+5. STYLE LOCK: match the visual language of Image 2${hasControlRef ? ' and Image 3' : ''} — same genre, same palette range, same light direction, same level of detail. MATERIALS, ORNAMENTS AND GEMS ARE NOT LOCKED: SUPPLEMENTARY NOTES / GLOBAL DIRECTION fully decide whether the part is solid, transparent, gemmed or plain. If they say immaterial, produce NO solid body and NO gems even if Image 2/3 contain them. Artistic freedom within the genre is encouraged.${hasControlRef ? '' : `
 5b. No isolated control reference is provided: inspect Image 2 for ${INC_STATIC_KINDS.has(patch.kind)
       ? 'panels, frames, ornaments or slots of the same role and reuse their genre / palette / light direction'
       : 'buttons, segmented controls or switches of the same role and reuse their genre / palette / light direction'}.`}
@@ -6257,7 +6320,7 @@ async function generateIncrementAssets() {
       const greenBase64 = await API.image(
         incrementAtlasPrompt(patch, states, {
           width, height, cellWidth, cellHeight, aspectLabel: aspect.label
-        }, styleSource, !!controlRef),
+        }, styleSource, !!controlRef, inc.aiDirection),
         controlRef ? [cropBase64, styleBase64, controlRef] : [cropBase64, styleBase64],
         { aspect: aspect.label, tier, model: settings.imageModel }
       );
@@ -6364,16 +6427,22 @@ async function applyIncrementPatches() {
       id: patch.id,
       kind: patch.kind,
       label: patch.label,
+      nodeName: patch.nodeName || '',
+      nodeId: patch.nodeId || '',
       states: patch.states.slice(),
       region: patch.region,
-      items: patch.items.map(item => ({ name: item.name, rect: item.rect })),
+      items: patch.items.map(item => ({ name: item.name, nodeId: item.nodeId || '', rect: item.rect })),
       defaultState: patch.states.find(stateName => patch.assets[stateName]) || states[0],
       assets: patch.assets
     }))
   });
-  log(`已回填增量：${res.frames} 个结果 Frame，图片 ${res.nodes} 个（同位置叠放；单选组首项默认显示选中态，其余默认态可见），` +
-      `隐藏旧节点 ${res.hiddenNodes || 0} 个，替换旧结果 ${res.removed || 0} 个。` +
-      `结果在「${res.resultFrameName || '增量结果'}」里。`, 'ok');
+  log(`已回填增量：${res.frames} 个「增量结果」` +
+      (res.placedBeside
+        ? `已放在基线右侧（基线是实例/只读节点，无法写入内部，原基线未改动）`
+        : `已放进基线内部、对齐原控件位置`) +
+      `，图片 ${res.nodes} 个（同位置叠放；单选组首项默认显示选中态，其余默认态可见），` +
+      `隐藏原控件 ${res.hiddenNodes || 0} 个（可随时在图层面板恢复），清理旧结果 ${res.removed || 0} 个。` +
+      `结果：${res.resultFrameName || '增量结果'}。`, 'ok');
   saveTaskState(true);
 }
 
@@ -6540,8 +6609,20 @@ $('inc-list').addEventListener('input', event => {
   }
   if (field === 'states') {
     patch.states = event.target.value.split(/[,，]/).map(value => value.trim()).filter(Boolean);
+    if (patch.stateNotes) {
+      for (const k of Object.keys(patch.stateNotes)) if (!patch.states.includes(k)) delete patch.stateNotes[k];
+    }
     patch.assets = {};
     patch.status = '状态已改，需重新生成';
+    updateIncrementResult();
+  }
+  if (field === 'stateNote') {
+    const st = event.target.dataset.state;
+    if (!patch.stateNotes) patch.stateNotes = {};
+    const v = event.target.value.trim();
+    if (v) patch.stateNotes[st] = v; else delete patch.stateNotes[st];
+    patch.assets = {};
+    patch.status = '状态外观已改，需重新生成';
     updateIncrementResult();
   }
   if (field === 'options') {
@@ -6568,6 +6649,9 @@ $('inc-list').addEventListener('change', event => {
   if (!INC_KINDS[kind]) return;
   patch.kind = kind;
   patch.states = INC_KINDS[kind].states.slice();
+  if (patch.stateNotes) {
+    for (const k of Object.keys(patch.stateNotes)) if (!patch.states.includes(k)) delete patch.stateNotes[k];
+  }
   patch.assets = {};
   patch.status = '控件形态已改，需重新生成';
   if (kind === 'radio' || kind === 'tabs') {
