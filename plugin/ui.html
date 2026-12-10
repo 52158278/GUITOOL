@@ -15,6 +15,12 @@
                     border-radius: 4px; padding: 6px 8px; font-size: 12px; }
   textarea { resize: vertical; min-height: 56px; }
   .row { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
+  .row > input, .row > select, .row > textarea { min-width: 0; }
+  /* 复选框不受全局 input{width:100%} 影响，否则会撑满整行把类型/删除键挤出可视区 */
+  .row > input[type="checkbox"] { width: auto; flex: 0 0 auto; }
+  /* 头部行在超窄面板自动换行，保证类型/标签/删除键永不被裁切；宽面板仍为单行 */
+  .inc-card > .row:first-child { flex-wrap: wrap; }
+  .inc-card { min-width: 0; }
   .steps { display: flex; gap: 4px; margin: 10px 0 14px; }
   .steps span { flex: 1; text-align: center; font-size: 11px; padding: 5px 0;
                 background: #2c2c2c; border-radius: 3px; color: #888; }
@@ -806,7 +812,7 @@ const state = {
   cleanedBackup: {},     // name → 清理前 base64，撤销清理框体用
   layerSplits: [],       // S2 拆分预览：{component, baseName, overlayName, overlayBase64, diff...}
   // 第 6 步：增量交互状态。patch={id,kind,label,region,items,states,options,assets,...}
-  incremental: { baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0, baseBase64: null, origin: null, states: [], patches: [], styleRefs: [], controlRefBase64: null, controlRefName: '' },
+  incremental: { baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0, baseBase64: null, origin: null, states: [], patches: [], families: [], styleRefs: [], controlRefBase64: null, controlRefName: '' },
   project: { id: '', name: '' }, // 当前项目；空 id 时退回旧单文件
   loadedFromSlim: false, // 是否从轻量备份恢复；为 true 时不得覆盖完整任务文件
   slimWarned: false
@@ -919,7 +925,7 @@ async function resetWorkspace() {
     restoredFrameId: null, cleanedBackup: {}, layerSplits: [],
     incremental: {
       baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0,
-      baseBase64: null, origin: null, states: [], patches: [],
+      baseBase64: null, origin: null, states: [], patches: [], families: [],
       styleRefs: [], controlRefBase64: null, controlRefName: ''
     },
     loadedFromSlim: false, slimWarned: false
@@ -3496,18 +3502,62 @@ $('btn-auto-batch').onclick = autoSelectNextBatch;
 // ============ 去底核心：单图自适应键 + 双背景差分键 ============
 function imageFromBase64(base64) {
   return new Promise((resolve, reject) => {
+    if (!base64 || typeof base64 !== 'string') { reject(new Error('图片数据为空（base64 缺失）')); return; }
     const image = new Image();
-    image.onload = () => resolve(image);
+    image.onload = () => {
+      if (!image.naturalWidth || !image.naturalHeight) {
+        reject(new Error('图片解码后尺寸为 0（模型可能返回了空图或损坏数据）'));
+      } else {
+        resolve(image);
+      }
+    };
     image.onerror = () => reject(new Error('图片加载失败'));
     image.src = 'data:image/png;base64,' + base64;
   });
 }
 
+// 取源尺寸：兼容 <img>（naturalWidth/Height）与 <canvas>（width/height）。
+// dualKeyAtlas 在增量/套组流程里收到的是 letterbox 后的 canvas，直接读 naturalWidth 会是 undefined → 宽度 0 → getImageData 报错。
+function sourceDimensions(src) {
+  const w = src.naturalWidth != null ? src.naturalWidth : src.width;
+  const h = src.naturalHeight != null ? src.naturalHeight : src.height;
+  return { w: w || 0, h: h || 0 };
+}
+
 function canvasFromImage(image, width, height) {
+  const sz = sourceDimensions(image);
+  if (!sz.w || !sz.h) throw new Error('源图尺寸为 0，无法绘制（模型可能返回了空图或损坏数据）');
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(width || image.naturalWidth));
-  canvas.height = Math.max(1, Math.round(height || image.naturalHeight));
+  canvas.width = Math.max(1, Math.round(width || sz.w));
+  canvas.height = Math.max(1, Math.round(height || sz.h));
   canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+// 按期望宽高比、保持原图总像素量级，算出目标宽高
+function dimsForRatio(image, ratio) {
+  const sz = sourceDimensions(image);
+  const area = sz.w * sz.h;
+  const w = Math.max(1, Math.round(Math.sqrt(area * ratio)));
+  const h = Math.max(1, Math.round(Math.sqrt(area / ratio)));
+  return { w, h };
+}
+
+// 把一张图等比 contain 绘制到指定尺寸画布，空白处用纯色填充（默认 #00FF00，后续键控会变透明）。
+// 用于模型不支持期望极端比例时，把绿/洋红两版归一到同一尺寸，保证 dual-key 对齐与网格切分准确。
+function letterboxImage(image, targetW, targetH, fill) {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(targetW));
+  canvas.height = Math.max(1, Math.round(targetH));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = fill || '#00FF00';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const sz = sourceDimensions(image);
+  if (!sz.w || !sz.h) throw new Error('源图尺寸为 0，无法归一化（模型可能返回了空图或损坏数据）');
+  const scale = Math.min(canvas.width / sz.w, canvas.height / sz.h);
+  const drawW = sz.w * scale;
+  const drawH = sz.h * scale;
+  ctx.drawImage(image, (canvas.width - drawW) / 2, (canvas.height - drawH) / 2, drawW, drawH);
   return canvas;
 }
 
@@ -3746,8 +3796,10 @@ function dualKeyAtlas(greenImage, magentaImage, opts) {
   const rows = (opts && opts.rows) || 1;
   // 4K 图集逐像素差分内存占用很大，超过 3072 边长先等比缩小再算
   const maxDimension = 3072;
-  let width = greenImage.naturalWidth;
-  let height = greenImage.naturalHeight;
+  // greenImage/magentaImage 可能是 <img>（旧流程）也可能是 letterbox 后的 <canvas>（增量/套组流程），统一取尺寸
+  const greenSz = sourceDimensions(greenImage);
+  let width = greenSz.w;
+  let height = greenSz.h;
   if (Math.max(width, height) > maxDimension) {
     const scale = maxDimension / Math.max(width, height);
     width = Math.max(1, Math.round(width * scale));
@@ -3896,6 +3948,49 @@ function dualKeyAtlas(greenImage, magentaImage, opts) {
   canvas.height = height;
   canvas.getContext('2d').putImageData(output, 0, 0);
   return { canvas, offsetX, offsetY, cols, rows, cellOffsets, normalized };
+}
+
+// 双背景差分不可用时的单图兜底：用自适应泛洪键控把绿底（或模型画的近似绿底）抠成透明。
+// 返回与 dualKeyAtlas 同构的 { canvas, cols, rows, normalized, fallback }，调用方无需区分。
+function singleKeyAtlas(greenImage, opts) {
+  const cols = (opts && opts.cols) || 1;
+  const rows = (opts && opts.rows) || 1;
+  const sz = sourceDimensions(greenImage);
+  // 与生成流程 extractAtlasAssets 的单图兜底保持一致：超 3072 先降采样，避免逐像素内存爆掉
+  const sampleScale = Math.min(1, 3072 / Math.max(sz.w, sz.h));
+  const src = canvasFromImage(greenImage,
+    Math.max(1, Math.round(sz.w * sampleScale)),
+    Math.max(1, Math.round(sz.h * sampleScale)));
+  const ctx = src.getContext('2d');
+  const imageData = ctx.getImageData(0, 0, src.width, src.height);
+  const bg = estimateDominantColor(imageData.data, src.width, src.height);
+  if (bg.coverage < 0.08) {
+    log('警告：背景色占比很低，单图去底可能残留（双背景差分不可用时质量会下降）', 'warn');
+  }
+  adaptiveKeyCell(imageData, bg);
+  ctx.putImageData(imageData, 0, 0);
+  return { canvas: src, cols, rows, normalized: null, fallback: true };
+}
+
+// 统一抠图入口：先做双背景差分；失败时让调用方重生成一次洋红版再试；仍失败则退化为单图键控兜底。
+// 避免"模型偶尔没保持比例"就让整张昂贵的生成白白失败。
+// regenMagenta: async () => magentaSource —— 调用方提供，重新生成并归一化好的洋红图源
+async function keyAtlasRobust(keyGreen, keyMagenta, opts, regenMagenta, label) {
+  try {
+    return dualKeyAtlas(keyGreen, keyMagenta, opts);
+  } catch (firstErr) {
+    if (incrementAbort) throw firstErr;
+    log(`${label} 双背景差分失败（${firstErr.message}），重生成洋红版重试…`, 'warn');
+    try {
+      const retryMagenta = await regenMagenta();
+      if (incrementAbort) throw firstErr;
+      return dualKeyAtlas(keyGreen, retryMagenta, opts);
+    } catch (secondErr) {
+      if (incrementAbort) throw secondErr;
+      log(`${label} 双背景差分仍失败（${secondErr.message}），改用单图键控兜底（边缘可能略逊于双背景）`, 'warn');
+      return singleKeyAtlas(keyGreen, opts);
+    }
+  }
 }
 
 // 单图兜底：按实际背景色从四周泛洪，把连通的背景整片抠掉（不再假设背景必须是绿色）
@@ -5598,6 +5693,7 @@ const INC_KINDS = {
   frame: { label: '边框/窗口框', states: ['default'], bleed: true },
   title: { label: '标题栏/横幅', states: ['default'], bleed: true },
   ornament: { label: '装饰件', states: ['default'] },
+  effect: { label: '特效/光效层', states: ['default'] },
   slot: { label: '物品格', states: ['default', 'selected', 'locked'] },
   badge: { label: '徽章/头像框', states: ['default', 'selected', 'locked'] },
   input: { label: '输入框', states: ['default', 'focus', 'disabled'] },
@@ -5612,7 +5708,7 @@ const INC_KINDS = {
   btn: { label: '按钮态', states: ['default', 'hover', 'pressed', 'disabled'] }
 };
 const INC_STATIC_KINDS = new Set([
-  'bg', 'plate', 'frame', 'title', 'ornament', 'slot', 'badge', 'input', 'icon', 'track', 'barfill'
+  'bg', 'plate', 'frame', 'title', 'ornament', 'effect', 'slot', 'badge', 'input', 'icon', 'track', 'barfill'
 ]);
 // 静态部件的结构约束：决定中空/满铺/留槽，是出图质量的关键
 const INC_STRUCTURE_HINT = {
@@ -5620,7 +5716,8 @@ const INC_STRUCTURE_HINT = {
   plate: 'a base panel/plate filling the footprint with solid or semi-transparent material. Flat or gently beveled interior, decorative rim, uniform rim thickness on all sides so the middle can stretch in 9-slice. Keep the inner area free of icons and text.',
   frame: 'ONLY the border/frame ring. The whole interior must stay the same flat background color so it is keyed out; never fill the interior with material. Even border width on all sides, ornate corners, straight stretchable edges.',
   title: 'a horizontal title bar / banner, elongated and symmetric, with ornate ends and a clear empty middle band reserved for native text. Do not draw any glyph or lettering.',
-  ornament: 'one isolated decorative motif (corner piece, filigree, ribbon, crest). Fully transparent surroundings, no panel behind it, no outer drop shadow.',
+  ornament: 'one isolated HARD decorative motif (corner piece, filigree, ribbon, crest, metal trim) — opaque/solid material feel. Fully transparent surroundings, no panel behind it, no outer drop shadow.',
+  effect: 'a floating light-effect / glow layer meant to be overlaid ON TOP of another UI element. Fully transparent surroundings; draw ONLY the glow, particles, light rays, sparkles, energy or aura — no panel, no frame, no solid body, no background plate, no second control. Keep a clear transparent margin so the effect can be placed freely over a base control.',
   slot: 'a square item slot with a recessed inner socket and a raised rim, empty center. Quality is expressed only through rim color and glow, not through extra ornaments.',
   badge: 'a badge / portrait ring with a hollow center for content, thick ornamental rim, symmetric silhouette. Do not draw any avatar, icon or number inside.',
   input: 'an input field with a hollow interior and a thin rim. Focus adds an outer glow while the silhouette stays identical; disabled is desaturated.',
@@ -5647,19 +5744,21 @@ const INC_STATE_HINT = {
   frame: 'no state variation; keep the single cell identical.',
   title: 'no state variation; keep the single cell identical.',
   ornament: 'no state variation; keep the single cell identical.',
+  effect: 'no state variation; keep the single cell identical.',
   icon: 'no state variation; keep the single cell identical.',
   track: 'no state variation; keep the single cell identical.',
   barfill: 'no state variation; keep the single cell identical.'
 };
 let incrementBusy = false;
 let incrementAbort = false;
+const incAiNotesBusy = new Set(); // 正在让 AI 写补充说明的 patch id
 
 function incEsc(value) {
   return String(value == null ? '' : value).replace(/[&<>"']/g, ch =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
 
-const INC_KIND_PATTERN = 'toggle|radio|tabs|check|btn|bg|plate|frame|title|ornament|slot|badge|input|icon|track|barfill';
+const INC_KIND_PATTERN = 'toggle|radio|tabs|check|btn|bg|plate|frame|title|ornament|effect|slot|badge|input|icon|track|barfill';
 
 function parseIncrementMarker(name) {
   const match = new RegExp(`^\\s*@(${INC_KIND_PATTERN})\\s*[:：]\\s*(.*)$`, 'i').exec(String(name || ''));
@@ -5891,6 +5990,8 @@ function applyIncrementAISuggestions(data, nodes) {
       items,
       assets: {},
       notes,
+      qualityColor: String(group.qualityColor || '').trim(),
+      familyId: '',
       stateNotes: {}
     };
   };
@@ -5964,8 +6065,111 @@ async function runIncrementAISuggest() {
   if (added === 0) log('AI 没有返回可用分组，可调整方向提示后重试，或手动添加。', 'err');
 }
 
+const INC_FAMILY_PALETTE = ['#55c2ff', '#ffb454', '#c792ea', '#73d991', '#ff7b72', '#e3c65a'];
+let incrementFamilySelection = new Set();
+
+function incrementFamilyList() {
+  const inc = state.incremental;
+  if (!Array.isArray(inc.families)) inc.families = [];
+  inc.families = inc.families.filter(family => family && family.id);
+  for (const family of inc.families) {
+    const members = incrementFamilyMembers(family);
+    if (!members.some(patch => patch.id === family.masterId)) family.masterId = members[0] ? members[0].id : '';
+  }
+  return inc.families;
+}
+
+function incrementFamilyMembers(family) {
+  return state.incremental.patches.filter(patch => family && patch.familyId === family.id);
+}
+
+function incrementFamilyById(id) {
+  return incrementFamilyList().find(family => family.id === id) || null;
+}
+
+function normalizeIncrementColor(value) {
+  const text = String(value || '').trim();
+  if (/^#[0-9a-f]{6}$/i.test(text)) return text;
+  if (/^#[0-9a-f]{3}$/i.test(text)) {
+    return '#' + text.slice(1).split('').map(ch => ch + ch).join('');
+  }
+  return '';
+}
+
+function incrementFamilyError(members) {
+  if (!Array.isArray(members) || members.length < 2) return '一套至少需要两个成员';
+  const first = members[0];
+  if (members.some(patch => patch.kind !== first.kind)) return '套组成员必须使用相同控件类型';
+  const states = (first.states || []).join('\n');
+  if (members.some(patch => (patch.states || []).join('\n') !== states)) return '套组成员必须使用相同状态列表和顺序';
+  const ratio = first.region.w / Math.max(1, first.region.h);
+  if (members.some(patch => Math.abs(patch.region.w / Math.max(1, patch.region.h) - ratio) / Math.max(0.001, ratio) > 0.12)) {
+    return '套组成员的宽高比需相近（误差不超过 12%）';
+  }
+  return '';
+}
+
+function invalidateIncrementFamily(family, status) {
+  for (const patch of incrementFamilyMembers(family)) {
+    patch.assets = {};
+    patch.status = status || '套组设置已改，需重新生成';
+  }
+}
+
+function invalidateIncrementPatch(patch, status, wholeFamily) {
+  const family = incrementFamilyById(patch.familyId);
+  if (family) {
+    invalidateIncrementFamily(family, status);
+  } else {
+    patch.assets = {};
+    patch.status = status;
+  }
+}
+
+function createIncrementFamilyFromSelection() {
+  const inc = state.incremental;
+  const members = inc.patches.filter(patch => incrementFamilySelection.has(patch.id));
+  if (members.some(patch => patch.familyId)) throw new Error('已属于其他套组的成员不能重复加入，请先解散原套组');
+  const error = incrementFamilyError(members);
+  if (error) throw new Error(error);
+  const id = 'inc-family-' + (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+  const family = { id, name: '套组 ' + (incrementFamilyList().length + 1), masterId: members[0].id };
+  incrementFamilyList().push(family);
+  for (const patch of members) {
+    patch.familyId = id;
+    patch.assets = {};
+    patch.status = '已加入套组，需重新生成';
+  }
+  incrementFamilySelection.clear();
+  log(`已组成「${family.name}」：${members.map(patch => patch.label).join('、')}；将走「套组整图」流程（同一张图生成保证一致性）。`, 'ok');
+}
+
+function dissolveIncrementFamily(family) {
+  if (!family) return;
+  invalidateIncrementFamily(family, '套组已解散，需独立重新生成');
+  for (const patch of incrementFamilyMembers(family)) patch.familyId = '';
+  state.incremental.families = incrementFamilyList().filter(entry => entry.id !== family.id);
+  log(`已解散「${family.name || '套组'}」。`);
+}
+
+function detachIncrementPatchFromFamily(patch) {
+  const family = incrementFamilyById(patch.familyId);
+  if (!family) return;
+  invalidateIncrementFamily(family, '套组成员已改，需重新生成');
+  patch.familyId = '';
+  const remaining = incrementFamilyMembers(family);
+  if (remaining.length < 2) {
+    for (const member of remaining) member.familyId = '';
+    state.incremental.families = incrementFamilyList().filter(entry => entry.id !== family.id);
+  } else if (family.masterId === patch.id) {
+    family.masterId = remaining[0].id;
+  }
+}
+
 function renderIncrementPanel() {
   const inc = state.incremental;
+  const families = incrementFamilyList();
+  incrementFamilySelection = new Set([...incrementFamilySelection].filter(id => inc.patches.some(patch => patch.id === id)));
   if ($('inc-ai-direction')) $('inc-ai-direction').value = inc.aiDirection || '';
   if ($('btn-inc-ai')) $('btn-inc-ai').disabled = !inc.baseNodeId || incrementBusy;
   $('inc-base-info').textContent = inc.baseNodeId
@@ -5982,19 +6186,46 @@ function renderIncrementPanel() {
     updateIncrementResult();
     return;
   }
-  list.innerHTML = inc.patches.map(patch => {
+  const familyPanels = families.map((family, index) => {
+    const members = incrementFamilyMembers(family);
+    const color = INC_FAMILY_PALETTE[index % INC_FAMILY_PALETTE.length];
+    return `<div class="inc-family" data-family-id="${incEsc(family.id)}" style="border:1px solid ${color};border-radius:4px;padding:6px;margin:8px 0 4px">
+      <div class="row" style="margin:0 0 4px">
+        <input data-family-field="name" value="${incEsc(family.name || '套组')}" style="flex:1">
+        <span class="muted" style="flex:0 0 auto">套组整图 · ${members.length} 个成员</span>
+        <button data-act="family-dissolve" class="ghost">解散</button>
+      </div>
+      <div class="muted">所有成员拼进同一张图一次生成，保证边框厚度/圆角/内槽一致；方向提示可驱动品质华丽度递增。</div>
+    </div>`;
+  }).join('');
+  const createBar = `<div class="row" style="margin:4px 0">
+    <button data-act="family-create" class="ghost" style="flex:1"${incrementFamilySelection.size < 2 ? ' disabled' : ''}>将勾选的 ${incrementFamilySelection.size} 项组成套组</button>
+    <span class="muted" style="flex:0 0 auto">同类型 / 同状态 / 相近宽高比</span>
+  </div>`;
+  list.innerHTML = createBar + familyPanels + inc.patches.map(patch => {
     const isOption = patch.kind === 'radio' || patch.kind === 'tabs';
     const assetKeys = Object.keys(patch.assets || {});
+    const family = incrementFamilyById(patch.familyId);
+    const familyIndex = family ? families.findIndex(entry => entry.id === family.id) : -1;
+    const familyColor = familyIndex >= 0 ? INC_FAMILY_PALETTE[familyIndex % INC_FAMILY_PALETTE.length] : '#3a3a3a';
+    const qualityColor = normalizeIncrementColor(patch.qualityColor);
     return `
-    <div class="inc-card" data-id="${incEsc(patch.id)}" style="border:1px solid #3a3a3a;border-radius:4px;padding:6px;margin:6px 0">
+    <div class="inc-card" data-id="${incEsc(patch.id)}" style="border:1px solid ${familyColor};border-radius:4px;padding:6px;margin:6px 0">
       <div class="row" style="margin:0 0 4px">
-        <select data-field="kind" style="flex:0 0 92px">
+        <input type="checkbox" data-field="family-pick" title="勾选后可组成套组"${incrementFamilySelection.has(patch.id) ? ' checked' : ''}${patch.familyId ? ' disabled' : ''} style="flex:0 0 auto">
+        <select data-field="kind" style="flex:0 1 92px;min-width:64px">
           ${Object.keys(INC_KINDS).map(kind => `<option value="${kind}"${kind === patch.kind ? ' selected' : ''}>${INC_KINDS[kind].label}</option>`).join('')}
         </select>
         <input data-field="label" value="${incEsc(patch.label)}" style="flex:1"${INC_STATIC_KINDS.has(patch.kind) ? ' title="该类型不生成文字，标签仅用于命名"' : ''}>
         ${INC_STATIC_KINDS.has(patch.kind) ? '<span class="muted" style="flex:0 0 auto;font-size:10px">无文字</span>' : ''}
         <button data-act="del" class="ghost">×</button>
       </div>
+      ${family ? `<div class="muted" style="color:${familyColor}">${incEsc(family.name || '套组')} · 套组整图</div>` : ''}
+      ${family ? `<div class="row" style="margin:4px 0 0">
+        <span class="muted" style="flex:0 0 52px">品质色</span>
+        <input type="color" data-field="qualityColor" value="${qualityColor || '#808080'}" style="flex:0 0 42px;padding:0;height:24px">
+        <span class="muted">${qualityColor ? incEsc(qualityColor) + '（整图中用它标注该成员品质）' : '未设置：建议选一个明确主色'}</span>
+      </div>` : ''}
       <div class="muted">区域 ${patch.region.x},${patch.region.y} · ${patch.region.w}×${patch.region.h}${patch.nodeName ? ' · ' + incEsc(patch.nodeName) : ''}</div>
       <div class="row" style="margin:4px 0 0">
         <span class="muted" style="flex:0 0 34px">状态</span>
@@ -6007,11 +6238,17 @@ function renderIncrementPanel() {
       <div class="row" style="margin:4px 0 0">
         <span class="muted" style="flex:0 0 52px">补充说明</span>
         <input data-field="notes" value="${incEsc(patch.notes || '')}" placeholder="可选：任何补充要求都行——轮廓形状、状态差异、风格自由度、特殊效果……都可以写" style="flex:1">
+        <button data-act="ai-notes" class="ghost" style="flex:0 0 auto;padding:6px 8px"${incAiNotesBusy.has(patch.id) || incrementBusy ? ' disabled' : ''} title="让 AI 按当前控件类型生成一条贴合的补充说明">${incAiNotesBusy.has(patch.id) ? '…' : 'AI 写'}</button>
       </div>
+      ${patch.notesStale ? '<div class="muted" style="color:#e3c65a;margin-top:2px">类型已改，原补充说明可能不再适用，点「AI 写」重新生成</div>' : ''}
       ${(patch.states.length > 1 || (patch.stateNotes && Object.keys(patch.stateNotes).length)) ? `<div style="margin:4px 0 0">
         <div class="muted" style="margin-bottom:2px">逐状态外观（可改，优先级高于补充说明）</div>
         ${patch.states.map(s => `<div class="row" style="margin:2px 0">
           <span class="muted" style="flex:0 0 52px">${incEsc(s)}</span>
+          <select data-field="stateMode" data-state="${incEsc(s)}" style="flex:0 0 78px;font-size:10px" title="换外观=整图重画；加特效=只生成一张透明光效图，叠加在默认态之上">
+            <option value="redraw"${incrementStateMode(patch, s) === 'redraw' ? ' selected' : ''}>换外观</option>
+            <option value="overlay"${incrementStateMode(patch, s) === 'overlay' ? ' selected' : ''}>加特效</option>
+          </select>
           <input data-field="stateNote" data-state="${incEsc(s)}" value="${incEsc((patch.stateNotes||{})[s]||'')}" placeholder="该状态的外观描述，留空则用补充说明" style="flex:1">
         </div>`).join('')}
       </div>` : ''}
@@ -6053,6 +6290,7 @@ async function scanIncrementBase() {
   inc.structure = exported.structure || null;
   if (typeof inc.aiDirection !== 'string') inc.aiDirection = '';
   inc.patches = [];
+  inc.families = [];
   inc.states = [];
   collectIncrementPatches(exported.structure, inc.patches, 0);
   if (!inc.patches.length) {
@@ -6091,6 +6329,8 @@ async function addManualIncrementPatch() {
     options: [],
     items: [{ name: label, rect: region }],
     assets: {},
+    qualityColor: '',
+    familyId: '',
     status: '手动添加，未生成'
   });
   renderIncrementPanel();
@@ -6137,11 +6377,14 @@ function drawIncrementPreview(dragRect) {
   ctx.drawImage(incrementPreviewImage, 0, 0, canvas.width, canvas.height);
   const scale = canvas.width / Math.max(1, inc.baseWidth);
   ctx.textBaseline = 'top';
+  const families = incrementFamilyList();
   inc.patches.forEach((patch, index) => {
-    ctx.strokeStyle = 'rgba(255,80,80,0.95)';
+    const familyIndex = families.findIndex(family => family.id === patch.familyId);
+    const outline = familyIndex >= 0 ? INC_FAMILY_PALETTE[familyIndex % INC_FAMILY_PALETTE.length] : '#ff5050';
+    ctx.strokeStyle = outline;
     ctx.lineWidth = Math.max(2, Math.round(scale * 2));
     ctx.strokeRect(patch.region.x, patch.region.y, patch.region.w, patch.region.h);
-    ctx.fillStyle = 'rgba(255,80,80,0.95)';
+    ctx.fillStyle = outline;
     ctx.font = `${Math.max(10, Math.round(12 * scale))}px sans-serif`;
     ctx.fillText(`${index + 1}. ${patch.label}`, patch.region.x + 4,
       patch.region.y + Math.max(10, Math.round(12 * scale)));
@@ -6209,6 +6452,8 @@ window.addEventListener('mouseup', () => {
     options: [],
     items: [{ name: '区域 ' + index, rect: region }],
     assets: {},
+    qualityColor: '',
+    familyId: '',
     status: '手动画框，未生成'
   });
   renderIncrementPanel();
@@ -6325,6 +6570,714 @@ function hasCnChars(s) { return /[\u4e00-\u9fff]/.test(s); }
 // 同一时间最多几个部件并发生图（叁思未公布并发上限，遇到 429 会自动退避重试）
 const INC_GEN_CONCURRENCY = 5;
 
+function buildIncrementCrop(patch, context, statesOverride) {
+  const { inc, baseImage, scaleX, scaleY } = context;
+  const item = patch.items[0];
+  if (!item) throw new Error('没有可生成的区域');
+  const states = (statesOverride && statesOverride.length) ? statesOverride.filter(Boolean) : patch.states.filter(Boolean);
+  if (!states.length) throw new Error('至少需要一个状态');
+  let pad = Math.max(4, Math.round(Math.max(item.rect.w, item.rect.h) * 0.15));
+  if (patch.items.length > 1) {
+    const rightNeighbor = patch.items
+      .filter(other => other !== item && other.rect.x >= item.rect.x + item.rect.w)
+      .sort((a, b) => a.rect.x - b.rect.x)[0];
+    if (rightNeighbor) {
+      const gap = rightNeighbor.rect.x - (item.rect.x + item.rect.w);
+      if (gap > 0) pad = Math.min(pad, Math.max(2, Math.floor(gap / 2)));
+    }
+  }
+  // 裁切框超出基线边界时整体等比缩进，保持 item.rect 原始宽高比；
+  // 避免单轴 clamp 把贴边的方形格子压成横宽/竖长（出图比例漂移的根因）。
+  const cx0 = item.rect.x - pad;
+  const cy0 = item.rect.y - pad;
+  const cw0 = item.rect.w + pad * 2;
+  const ch0 = item.rect.h + pad * 2;
+  const cx = clamp(cx0, 0, inc.baseWidth);
+  const cy = clamp(cy0, 0, inc.baseHeight);
+  const availW = Math.max(1, inc.baseWidth - cx);
+  const availH = Math.max(1, inc.baseHeight - cy);
+  const fit = Math.min(1, availW / cw0, availH / ch0);
+  const cw = Math.max(1, Math.round(cw0 * fit));
+  const ch = Math.max(1, Math.round(ch0 * fit));
+  const crop = document.createElement('canvas');
+  crop.width = Math.max(1, Math.round(cw * scaleX));
+  crop.height = Math.max(1, Math.round(ch * scaleY));
+  crop.getContext('2d').drawImage(
+    baseImage, cx * scaleX, cy * scaleY, crop.width, crop.height, 0, 0, crop.width, crop.height
+  );
+  return { item, states, cx, cy, cw, ch, crop, cropBase64: crop.toDataURL('image/png').split(',')[1] };
+}
+
+// 增量生图拆成三阶段，供套组「先全绿、再全洋红」两阶段并发批处理复用：
+//   incrementGreenPhase   → 绿图 + 归一化（返回后续阶段所需上下文；abort 返回 null，比例不符等抛错）
+//   incrementMagentaPhase → 洋红图 + 归一化（abort 抛 'aborted'）
+//   incrementKeyPhase     → 双背景键控（失败兜底）+ 切 cell + 组装 assets
+// generateSingleIncrementAssets 按原顺序串起三阶段，行为与拆分前完全一致。
+async function incrementGreenPhase(patch, context, opts) {
+  if (incrementAbort) return null;
+  const useStates = (opts && opts.states && opts.states.length) ? opts.states : patch.states;
+  const extraRefs = (opts && opts.extraRefs) || [];
+  const refine = !!(opts && opts.refine);
+  const prepared = buildIncrementCrop(patch, context, useStates);
+  const { states, cx, cy, cw, ch, crop, cropBase64 } = prepared;
+  const cellWidth = Math.max(64, Math.round(crop.width * 2));
+  const cellHeight = Math.max(64, Math.round(crop.height * 2));
+  const width = cellWidth * states.length;
+  const height = cellHeight;
+  const aspect = nearestAspect(width, height);
+  const tier = (opts && opts.tier) || resolutionTier(width, height);
+  log(`[增量] ${patch.kind}:${patch.label}${refine ? '（精修）' : ''} 生成 ${states.join('/')}，比例 ${aspect.label}${tier === '2K' ? '，2K' : ''}…`);
+  const prompt = refine
+    ? incrementRefinePrompt(patch, states, { width, height, cellWidth, cellHeight, aspectLabel: aspect.label }, context)
+    : incrementAtlasPrompt(patch, states, { width, height, cellWidth, cellHeight, aspectLabel: aspect.label }, context.styleSource, !!context.controlRef, context.inc.aiDirection, context.styleBase64List.length);
+  const greenBase64 = await API.image(
+    prompt,
+    [cropBase64, ...extraRefs, ...context.styleBase64List, ...(context.controlRef ? [context.controlRef] : [])],
+    { aspect: aspect.label, tier, model: settings.imageModel }
+  );
+  if (incrementAbort) return null;
+  const greenImage = await imageFromBase64(greenBase64);
+  if (incrementAbort) return null;
+  // targetRatio = blockout 真实比例（网格切分依据）；requestedRatio = 向模型请求的预设比例。
+  // 两者本就可能不同（极端比例下最近预设与真实比例差距大），这正是需要 letterbox 归一化的原因。
+  // 只校验模型是否遵循了"请求的比例"——偏差过大才说明模型没按请求出图；绝不能拿 targetRatio 当失败判据。
+  const targetRatio = width / height;
+  const requestedRatio = aspect.ratio;
+  const actual = greenImage.naturalWidth / greenImage.naturalHeight;
+  const reqDev = Math.abs(actual - requestedRatio) / requestedRatio;
+  if (reqDev > 0.5) {
+    throw new Error(`出图比例不符（请求 ${requestedRatio.toFixed(2)}:1，实际 ${actual.toFixed(2)}:1，偏差 ${(reqDev * 100).toFixed(0)}%），模型未按请求比例出图`);
+  }
+  if (Math.abs(actual - targetRatio) / targetRatio > 0.01) {
+    log(`[增量] ${patch.label} 实际比例 ${actual.toFixed(2)}:1 → 归一化到 blockout 比例 ${targetRatio.toFixed(2)}:1`, 'warn');
+  }
+  const target = dimsForRatio(greenImage, targetRatio);
+  const keyGreen = letterboxImage(greenImage, target.w, target.h);
+  const keyGreenBase64 = keyGreen.toDataURL('image/png').split(',')[1];
+  return { states, cx, cy, cw, ch, aspect, tier, target, keyGreen, keyGreenBase64, incLabel: `[增量] ${patch.label}`, baseW: context.inc.baseWidth, baseH: context.inc.baseHeight };
+}
+
+async function incrementMagentaPhase(g) {
+  log(`${g.incLabel} 洋红底版本…`);
+  const mb = await API.image(DUAL_BG_PROMPT, [g.keyGreenBase64], {
+    aspect: g.aspect.label, tier: g.tier, model: settings.matteModel
+  });
+  if (incrementAbort) throw new Error('aborted');
+  return letterboxImage(await imageFromBase64(mb), g.target.w, g.target.h, '#FF00FF');
+}
+
+async function incrementKeyPhase(g, magentaSource, opts) {
+  const keyed = await keyAtlasRobust(g.keyGreen, magentaSource, { cols: g.states.length, rows: 1 }, () => incrementMagentaPhase(g), g.incLabel);
+  if (keyed.fallback) {
+    log(`${g.incLabel} 双背景差分不可用，已用单图键控兜底输出`, 'warn');
+  } else if (keyed.normalized) {
+    log(`${g.incLabel} 洋红版已按包围盒归一（${keyed.normalized.scaleX.toFixed(2)}× ${keyed.normalized.scaleY.toFixed(2)}×）`, 'ok');
+  }
+  const atlas = keyed.canvas;
+  const cellW = atlas.width / g.states.length;
+  const cells = g.states.map((stateName, index) => {
+    const cell = document.createElement('canvas');
+    cell.width = Math.max(1, Math.round(cellW));
+    cell.height = Math.max(1, Math.round(atlas.height));
+    cell.getContext('2d').drawImage(
+      atlas, Math.round(index * cellW), 0, cell.width, cell.height, 0, 0, cell.width, cell.height
+    );
+    return { stateName, cell, box: trimAlphaBBox(cell) };
+  });
+  const validCells = cells.filter(entry => entry.box);
+  if (!validCells.length) throw new Error('抠图后没有前景像素');
+  const ux0 = Math.min(...validCells.map(entry => entry.box.x));
+  const uy0 = Math.min(...validCells.map(entry => entry.box.y));
+  const ux1 = Math.max(...validCells.map(entry => entry.box.x + entry.box.canvas.width));
+  const uy1 = Math.max(...validCells.map(entry => entry.box.y + entry.box.canvas.height));
+  const uw = Math.max(1, Math.round(ux1 - ux0));
+  const uh = Math.max(1, Math.round(uy1 - uy0));
+  if (!isFinite(uw) || !isFinite(uh)) throw new Error('状态图包围盒计算失败');
+  // 可选 cellAspect：把输出锁到指定格子比例。模型若把 silhouette 画歪（竖/横），
+  // 这里将键控内容 contain 进同比例画布、rect 同比例居中扩出并夹回基线，
+  // 保证回填格子比例稳定，不随模型自由发挥漂移（套组场景传入家族格子比例）。
+  const lockAspect = opts && opts.cellAspect && isFinite(opts.cellAspect) && opts.cellAspect > 0 ? opts.cellAspect : 0;
+  let outW = uw, outH = uh, offX = 0, offY = 0;
+  if (lockAspect) {
+    if (uw / uh > lockAspect) { outH = Math.max(1, Math.round(uw / lockAspect)); }
+    else { outW = Math.max(1, Math.round(uh * lockAspect)); }
+    offX = Math.round((outW - uw) / 2);
+    offY = Math.round((outH - uh) / 2);
+  }
+  const baseW = g.baseW || 0, baseH = g.baseH || 0;
+  const assets = {};
+  cells.forEach(({ stateName, cell, box }) => {
+    if (!box) return;
+    const shared = document.createElement('canvas');
+    shared.width = outW;
+    shared.height = outH;
+    const boxW = box.canvas.width;
+    const boxH = box.canvas.height;
+    shared.getContext('2d').drawImage(
+      cell, box.x, box.y, boxW, boxH, offX + (box.x - ux0), offY + (box.y - uy0), boxW, boxH
+    );
+    const sharedBase64 = shared.toDataURL('image/png').split(',')[1];
+    if (!sharedBase64 || sharedBase64.length < 50) throw new Error(`「${stateName}」切图失败（空图）`);
+    let rx = g.cx + ux0 / atlas.width * g.cw;
+    let ry = g.cy + uy0 / atlas.height * g.ch;
+    let rw = uw / atlas.width * g.cw;
+    let rh = uh / atlas.height * g.ch;
+    if (lockAspect) {
+      const cxp = rx + rw / 2, cyp = ry + rh / 2;
+      if (rw / rh > lockAspect) { rh = rw / lockAspect; } else { rw = rh * lockAspect; }
+      rx = cxp - rw / 2;
+      ry = cyp - rh / 2;
+      if (baseW > 0) { rx = clamp(rx, 0, baseW); rw = Math.min(rw, baseW - rx); }
+      if (baseH > 0) { ry = clamp(ry, 0, baseH); rh = Math.min(rh, baseH - ry); }
+    }
+    assets[stateName] = {
+      base64: sharedBase64,
+      rect: {
+        x: Math.round(rx),
+        y: Math.round(ry),
+        w: Math.max(1, Math.round(rw)),
+        h: Math.max(1, Math.round(rh))
+      }
+    };
+  });
+  return assets;
+}
+
+async function generateSingleIncrementAssets(patch, context, opts) {
+  const g = await incrementGreenPhase(patch, context, opts);
+  if (!g) return null;
+  const magentaSource = await incrementMagentaPhase(g);
+  if (incrementAbort) return null;
+  return incrementKeyPhase(g, magentaSource);
+}
+
+async function runIndependentIncrementPatch(patch, context) {
+  if (incrementAbort) { patch.status = '已停止'; return false; }
+  patch.status = '生成中…';
+  renderIncrementPanel();
+  try {
+    const assets = {};
+    const redraw = incrementRedrawStates(patch);
+    if (redraw.length) {
+      const base = await generateSingleIncrementAssets(patch, context, { states: redraw });
+      if (!base) {
+        patch.status = '已停止';
+        renderIncrementPanel();
+        saveTaskState();
+        return false;
+      }
+      Object.assign(assets, base);
+    }
+    const overlays = await generateMemberOverlays(patch, context);
+    if (overlays) Object.assign(assets, overlays);
+    else if (incrementAbort) {
+      patch.status = '已停止';
+      renderIncrementPanel();
+      saveTaskState();
+      return false;
+    }
+    if (!Object.keys(assets).length) throw new Error('没有生成任何状态图');
+    patch.assets = assets;
+    patch.status = '已生成 ' + Object.keys(assets).join('/');
+    log(`[增量] ${patch.label} 完成：` +
+      Object.keys(assets).map(key => `${key} ${assets[key].rect.w}×${assets[key].rect.h}`).join('，'), 'ok');
+    renderIncrementPanel();
+    saveTaskState();
+    return true;
+  } catch (e) {
+    patch.status = '失败：' + e.message;
+    log(`[增量] ${patch.label} 失败：${e.message}`, 'err');
+    renderIncrementPanel();
+    saveTaskState();
+    return false;
+  }
+}
+
+// ---------- 套组整图（atlas）流程 + 状态特效层 ----------
+
+function incrementStateMode(patch, stateName) {
+  const modes = patch && patch.stateModes ? patch.stateModes : {};
+  return modes[stateName] === 'overlay' ? 'overlay' : 'redraw';
+}
+
+function incrementRedrawStates(patch) {
+  return (patch.states || []).filter(s => incrementStateMode(patch, s) !== 'overlay');
+}
+
+function incrementOverlayStates(patch) {
+  return (patch.states || []).filter(s => incrementStateMode(patch, s) === 'overlay');
+}
+
+// 精修提示：忠实复刻 atlas 中该成员的图，只提升清晰度，不改变设计
+function incrementRefinePrompt(patch, states, output, context) {
+  const tr = v => hasCnChars(v) ? `${v}\n(Translate this into concrete English visual terms before drawing.)` : v;
+  const stateNotes = patch.stateNotes || {};
+  const perState = states.map(s => {
+    const n = String(stateNotes[s] || '').trim();
+    return n ? `- ${s}: ${tr(n)}` : '';
+  }).filter(Boolean).join('\n');
+  const direction = String(context.inc.aiDirection || '').trim();
+  const notes = String(patch.notes || '').trim();
+  return `
+You are a senior game-UI artist doing a HIGH-FIDELITY RENDER pass of one existing game-UI control.
+
+Images:
+- Image 1: placement crop (gray blockout) — defines ONLY the footprint: position, width, height, corner radius, alignment.
+- Image 2: the ALREADY-GENERATED consistent sheet for THIS control, with its ${states.length} state(s) in order left-to-right. This is the source of truth — reproduce it faithfully.
+- Images 3+: art-direction references of the same game.
+
+TASK: redraw the SAME control from Image 2 at higher fidelity/sharpness, in ${states.length} state(s) as a single horizontal row, on a flat SOLID #00FF00 background.
+
+FAITHFULNESS LOCK (highest priority):
+- Keep the EXACT outer silhouette, rim thickness, corner radii, inner socket, bevels, highlights, materials and ornaments from Image 2. Do NOT redesign, simplify, add or remove anything.
+- Keep each state's appearance exactly as shown in its Image 2 cell (state differences must match Image 2).
+- Only improve crispness, anti-aliasing, material detail and shading quality — same design, cleaner render.
+
+${perState ? `PER-STATE APPEARANCE (overrides Image 2 for that cell only if present):\n${perState}` : ''}
+${notes ? `SUPPLEMENTARY NOTES: ${tr(notes)}` : ''}
+${direction ? `GLOBAL DIRECTION: ${tr(direction)}` : ''}
+
+HARD RULES:
+1. SILHOUETTE LOCK: match Image 2's silhouette and Image 1's footprint exactly.
+2. GEOMETRY LOCK: all states identical size, scale, rotation and outer contour.
+3. STATE LOCK: ${INC_STATE_HINT[patch.kind] || 'highlighted vs normal'} — but only as shown in Image 2.
+4. Solid #00FF00 background everywhere outside the control; no text, no numbers, no scenery, no extra drop shadow beyond what Image 2 shows.
+5. ${INC_KINDS[patch.kind] && INC_KINDS[patch.kind].bleed ? 'Fill the cell edge to edge.' : 'Control centered with 8-12% empty margin; never bleed across cells.'}
+
+States in order: ${states.join(', ')}.
+Output about ${output.aspectLabel} (${output.width}x${output.height}px, ${states.length} equal cells, each about ${output.cellWidth}x${output.cellHeight}px).
+`.trim();
+}
+
+// 拼套组 blockout 图集：每个成员一行，每行 N 个状态格，所有格子等大
+function buildFamilyAtlasBlockout(members, states, context) {
+  const crops = members.map(patch => buildIncrementCrop(patch, context, states));
+  const cellW = Math.max(...crops.map(c => c.crop.width));
+  const cellH = Math.max(...crops.map(c => c.crop.height));
+  const rows = members.length;
+  const cols = states.length;
+  const atlas = document.createElement('canvas');
+  atlas.width = cellW * cols;
+  atlas.height = cellH * rows;
+  const ctx = atlas.getContext('2d');
+  ctx.fillStyle = '#2a2a2a';
+  ctx.fillRect(0, 0, atlas.width, atlas.height);
+  crops.forEach((c, i) => {
+    const dx = Math.floor((cellW - c.crop.width) / 2);
+    const dy = Math.floor((cellH - c.crop.height) / 2);
+    for (let j = 0; j < cols; j++) {
+      ctx.drawImage(c.crop, j * cellW + dx, dy);
+    }
+  });
+  return { crops, cellW, cellH, rows, cols, atlas, base64: atlas.toDataURL('image/png').split(',')[1] };
+}
+
+// 套组整图提示：一张图里画所有成员，几何锁定，品质差异由颜色/华丽度决定
+function familyAtlasPrompt(members, states, output, context, aiSuggestion) {
+  const tr = v => hasCnChars(v) ? `${v}\n(Translate this into concrete English visual terms before drawing.)` : v;
+  const kind = INC_KINDS[members[0].kind];
+  const direction = String(context.inc.aiDirection || '').trim();
+  const memberLines = members.map((patch, i) => {
+    const color = normalizeIncrementColor(patch.qualityColor);
+    const n = String(patch.notes || '').trim();
+    return `Row ${i + 1} — "${patch.label}"${color ? ` [quality color: ${color}]` : ''}${n ? `: ${n}` : ''}`;
+  }).join('\n');
+  const styleCount = Math.max(1, context.styleBase64List.length);
+  const styleImages = styleCount > 1
+    ? `Images 3-${2 + styleCount}: ${styleCount} art-direction references of the same game.`
+    : `Image 3: ${context.styleSource === 'base' ? 'the full existing UI of the same game' : 'an art-direction reference of the same game'} — palette, materials, lighting, ornament language.`;
+  const restrained = !aiSuggestion || aiSuggestion.toUpperCase().includes('RESTRAINED');
+  return `
+You are a senior game-UI artist producing a RANK-FAMILY SHEET: the SAME ${kind.label} in ${members.length} quality ranks, each rank in ${states.length} state(s).
+
+Images:
+- Image 1: a placement atlas (${members.length} rows x ${states.length} cols). Each gray cell is the flat blockout footprint for one control — it defines ONLY position, width, height, corner radius and alignment. Row i is rank i (see the row list below). All rows are the SAME control type; only quality rank differs.
+- ${styleImages}
+
+TASK: fill every cell with a finished game-UI ${kind.label}, on a flat SOLID #00FF00 background.
+LAYOUT: ${members.length} rows (one per rank, top-to-bottom) x ${states.length} columns (one per state, left-to-right).
+Rows (top to bottom):
+${memberLines}
+${states.length > 1 ? `Columns (left to right) are the states in order: ${states.join(', ')}.` : ''}
+
+RANK CONSISTENCY (the whole point): every row shares the IDENTICAL control geometry — same outer silhouette, same rim thickness, same corner radii, same inner socket, same bevel structure. Only quality color, glow intensity and ornament richness may change between rows. The silhouette and rim must read as ONE master shape upgraded across ranks, NOT several different designs.
+${restrained
+  ? `No ornament escalation was requested: keep every row RESTRAINED — differ only by rim color and a faint glow. Do NOT add extra gems, filigree or ornaments beyond what the references show. A subtle rank-up feel is acceptable, but nothing flashy.`
+  : `ORNAMENT ESCALATION (follow this for how richness increases across rows):\n${tr(aiSuggestion)}`}
+
+${direction ? `GLOBAL ARTIST DIRECTION: ${tr(direction)}` : ''}
+
+HARD RULES:
+1. GEOMETRY LOCK ACROSS ALL CELLS: identical silhouette, rim size, corner radii and inner socket in every row and column. Never reshape the control between ranks.
+2. RANK = color + glow + (only if guided above) ornament richness — never a new silhouette.
+3. STATE LOCK within each row: ${INC_STATE_HINT[members[0].kind] || 'highlighted vs normal'}. State differences must be unmistakable but must not change the silhouette.
+4. Green-screen: fill all non-control pixels with solid #00FF00; no drop shadow, no page scenery, no text, no numbers, no watermark.
+5. Fill each cell: ${kind && kind.bleed ? 'the part must reach all four cell edges.' : 'the control sits centered with 8-12% empty margin; never bleed across cells.'}
+
+Output about ${output.aspectLabel} (${output.width}x${output.height}px, ${members.length} rows x ${states.length} cols, each cell about ${output.cellWidth}x${output.cellHeight}px).
+`.trim();
+}
+
+// 让语言模型判断方向是否要求华丽度递增，并给出每级装饰建议
+async function suggestFamilyOrnaments(family, members, context) {
+  if (incrementAbort) return 'RESTRAINED';
+  const direction = String(context.inc.aiDirection || '').trim();
+  const memberDesc = members.map((patch, i) => `${i + 1}. ${patch.label}${normalizeIncrementColor(patch.qualityColor) ? '（' + patch.qualityColor + '）' : ''}`).join('\n');
+  const prompt = `You are advising a game-UI artist. The user grouped these ${members.length} controls into one quality-rank family:\n${memberDesc}\n\nUser's direction for this family:\n${direction || '(none provided)'}\n\nDecide: does the direction explicitly ask the ranks to become increasingly ornate / hua-li / higher-class as rank increases?\n- If YES: write one short English sentence per rank (in the SAME order as the list above) describing how ornate that rank should be, e.g. "1: plain rim only; 2: add subtle corner accents; 3: add gems and filigree; 4: full ornate crest". Output ONLY these lines, nothing else.\n- If NO (the direction only mentions color/quality distinction, or is empty): output exactly the single word RESTRAINED on its own line, nothing else.`;
+  try {
+    const raw = await API.chat(settings.analyzeModel, [{ role: 'user', content: [{ type: 'text', text: prompt }] }]);
+    const text = String(raw || '').trim();
+    log(`[套组] 华丽度判断：${text.length > 140 ? text.slice(0, 140) + '…' : text}`, text.toUpperCase().includes('RESTRAINED') ? '' : 'ok');
+    return text || 'RESTRAINED';
+  } catch (e) {
+    log(`[套组] 华丽度建议获取失败，按克制处理：${e.message}`, 'warn');
+    return 'RESTRAINED';
+  }
+}
+
+// 让 AI 按当前控件类型 + 全局方向，生成一条贴合的「补充说明」（改类型后旧说明不再适用时用）
+async function suggestPatchNotes(patch) {
+  if (incrementAbort) return '';
+  const kind = INC_KINDS[patch.kind];
+  if (!kind) return '';
+  const inc = state.incremental;
+  const direction = String(inc && inc.aiDirection || '').trim();
+  const structure = INC_STRUCTURE_HINT[patch.kind] || '';
+  const stateHint = INC_STATE_HINT[patch.kind] || '';
+  const prompt = `You are a senior game-UI art director. A control was just (re)categorized as: ${kind.label} (kind key: ${patch.kind}).
+Structural constraints for this kind: ${structure}
+${stateHint ? `State semantics: ${stateHint}` : ''}
+${direction ? `Global art direction for this screen (highest priority): ${direction}` : ''}
+
+The user's old supplementary notes were written for a DIFFERENT control type and no longer fit. Write a NEW, fitting supplementary description in Chinese (matching the user's language) that tells the image model exactly how this "${kind.label}" should look — material, silhouette, key visual features, and what to avoid. Keep it to ONE concise sentence, under 40 Chinese characters, specific and concrete. For light-effect kinds, describe glow/particles/aura — never a solid frame or panel.
+Output ONLY the description text. No quotes, no labels, no preamble, no explanation.`;
+  try {
+    const raw = await API.chat(settings.analyzeModel, [{ role: 'user', content: [{ type: 'text', text: prompt }] }]);
+    const text = String(raw || '').trim().replace(/^["'“”「」]+|["'“”「」]+$/g, '').trim();
+    log(`[增量] ${patch.label} AI 生成补充说明：${text.length > 80 ? text.slice(0, 80) + '…' : text}`, text ? 'ok' : 'warn');
+    return text;
+  } catch (e) {
+    log(`[增量] ${patch.label} AI 生成补充说明失败：${e.message}`, 'warn');
+    return '';
+  }
+}
+
+// 生成套组整图并统一抠图，返回带透明的 keyed 图集
+async function generateFamilyAtlasKeyed(family, members, states, blockout, aiSuggestion, context) {
+  if (incrementAbort) return null;
+  const { rows, cols, cellW, cellH } = blockout;
+  const width = cellW * cols;
+  const height = cellH * rows;
+  const aspect = nearestAspect(width, height);
+  log(`[套组] ${family.name || '未命名'} 生成整图 atlas（${rows}行×${cols}列，2K）…`);
+  const greenBase64 = await API.image(
+    familyAtlasPrompt(members, states, { width, height, cellWidth: cellW, cellHeight: cellH, aspectLabel: aspect.label }, context, aiSuggestion),
+    [blockout.base64, ...context.styleBase64List],
+    { aspect: aspect.label, tier: '2K', model: settings.imageModel }
+  );
+  if (incrementAbort) return null;
+  const greenImage = await imageFromBase64(greenBase64);
+  if (incrementAbort) return null;
+  // targetRatio = blockout 真实比例（网格切分依据）；requestedRatio = 向模型请求的预设比例。
+  // 两者本就可能不同（极端比例下最近预设与真实比例差距大），这正是需要 letterbox 归一化的原因。
+  // 只校验模型是否遵循了"请求的比例"——偏差过大才说明模型没按请求出图；绝不能拿 targetRatio 当失败判据。
+  const targetRatio = width / height;
+  const requestedRatio = aspect.ratio;
+  const actual = greenImage.naturalWidth / greenImage.naturalHeight;
+  const reqDev = Math.abs(actual - requestedRatio) / requestedRatio;
+  if (reqDev > 0.5) {
+    throw new Error(`整图比例不符（请求 ${requestedRatio.toFixed(2)}:1，实际 ${actual.toFixed(2)}:1，偏差 ${(reqDev * 100).toFixed(0)}%），模型未按请求比例出图`);
+  }
+  if (Math.abs(actual - targetRatio) / targetRatio > 0.01) {
+    log(`[套组] 整图实际比例 ${actual.toFixed(2)}:1 → 归一化到 blockout 比例 ${targetRatio.toFixed(2)}:1`, 'warn');
+  }
+  const target = dimsForRatio(greenImage, targetRatio);
+  const keyGreen = letterboxImage(greenImage, target.w, target.h);
+  const keyGreenBase64 = keyGreen.toDataURL('image/png').split(',')[1];
+  const familyLabel = `[套组] ${family.name || '未命名'}`;
+  const regenMagenta = async () => {
+    log(`${familyLabel} 整图洋红底版本…`);
+    const mb = await API.image(DUAL_BG_PROMPT, [keyGreenBase64], { aspect: aspect.label, tier: '2K', model: settings.matteModel });
+    if (incrementAbort) throw new Error('aborted');
+    return letterboxImage(await imageFromBase64(mb), target.w, target.h, '#FF00FF');
+  };
+  const keyMagenta = await regenMagenta();
+  if (incrementAbort) return null;
+  const keyed = await keyAtlasRobust(keyGreen, keyMagenta, { cols, rows }, regenMagenta, familyLabel);
+  if (keyed.fallback) {
+    log(`${familyLabel} 双背景差分不可用，已用单图键控兜底输出`, 'warn');
+  } else if (keyed.normalized) {
+    log(`${familyLabel} 洋红版已按包围盒归一（${keyed.normalized.scaleX.toFixed(2)}× ${keyed.normalized.scaleY.toFixed(2)}×）`, 'ok');
+  }
+  return { canvas: keyed.canvas, cols, rows };
+}
+
+// 从 keyed 图集里取出某个成员的一整行（所有状态横向拼接）作为精修参考
+function extractFamilyMemberRow(keyed, rowIndex, cols) {
+  const atlas = keyed.canvas;
+  const cw = Math.max(1, Math.round(atlas.width / keyed.cols));
+  const ch = Math.max(1, Math.round(atlas.height / keyed.rows));
+  const row = document.createElement('canvas');
+  row.width = cw * cols;
+  row.height = ch;
+  const ctx = row.getContext('2d');
+  for (let c = 0; c < cols; c++) {
+    ctx.drawImage(atlas, c * cw, rowIndex * ch, cw, ch, c * cw, 0, cw, ch);
+  }
+  return row;
+}
+
+// 「加特效」状态的独立提示：只画透明光效，不画底框
+function incrementOverlayPrompt(patch, stateName, context) {
+  const tr = v => hasCnChars(v) ? `${v}\n(Translate this into concrete English visual terms before drawing.)` : v;
+  const stateNote = String((patch.stateNotes || {})[stateName] || '').trim();
+  const notes = String(patch.notes || '').trim();
+  const direction = String(context.inc.aiDirection || '').trim();
+  return `
+You are a senior game-UI artist producing a STANDALONE OVERLAY EFFECT for the "${stateName}" state of a ${INC_KINDS[patch.kind].label}.
+
+Images:
+- Image 1: placement crop (gray blockout) showing the footprint where the effect will sit. Defines position/size only.
+- Image 2: art-direction reference of the same game.
+
+TASK: draw exactly ONE floating light-effect layer on a flat SOLID #00FF00 background. This image will be placed OVER a base control, so draw ONLY the glow / particles / light rays / aura / sparkles — NO frame, NO panel, NO solid body, NO control shape, NO background plate. Fully transparent surroundings after keying.
+PART STRUCTURE: ${INC_STRUCTURE_HINT.effect}
+${stateNote ? `EFFECT DESCRIPTION (highest priority): ${tr(stateNote)}` : notes ? `EFFECT DESCRIPTION: ${tr(notes)}` : `EFFECT DESCRIPTION: a clean, restrained ${stateName}-state glow fitting a ${INC_KINDS[patch.kind].label}.`}
+${direction ? `GLOBAL DIRECTION: ${tr(direction)}` : ''}
+
+HARD RULES:
+1. Effect only — never draw the base control itself.
+2. Centered in the cell with a transparent margin; keep it so it can sit over a control of that footprint.
+3. Solid #00FF00 background everywhere else; no text, no numbers, no scenery, no second control.
+Output about square-ish (single cell).
+`.trim();
+}
+
+// 生成一个「加特效」状态的独立透明图（不与底框合成）
+async function generateOverlayIncrementAssets(patch, stateName, context) {
+  if (incrementAbort) return null;
+  const prepared = buildIncrementCrop(patch, context, [stateName]);
+  const { cx, cy, cw, ch, crop, cropBase64 } = prepared;
+  const cellWidth = Math.max(64, Math.round(crop.width * 2));
+  const cellHeight = Math.max(64, Math.round(crop.height * 2));
+  const aspect = nearestAspect(cellWidth, cellHeight);
+  log(`[增量] ${patch.label}「${stateName}」生成特效层（2K）…`);
+  const greenBase64 = await API.image(
+    incrementOverlayPrompt(patch, stateName, context),
+    [cropBase64, ...context.styleBase64List, ...(context.controlRef ? [context.controlRef] : [])],
+    { aspect: aspect.label, tier: '2K', model: settings.imageModel }
+  );
+  if (incrementAbort) return null;
+  const greenImage = await imageFromBase64(greenBase64);
+  if (incrementAbort) return null;
+  const overlayLabel = `[增量] ${patch.label}「${stateName}」`;
+  const regenMagenta = async () => {
+    log(`${overlayLabel} 洋红底版本…`);
+    const mb = await API.image(DUAL_BG_PROMPT, [greenBase64], { aspect: aspect.label, tier: '2K', model: settings.matteModel });
+    if (incrementAbort) throw new Error('aborted');
+    return imageFromBase64(mb);
+  };
+  const magentaImage = await regenMagenta();
+  if (incrementAbort) return null;
+  const keyed = await keyAtlasRobust(greenImage, magentaImage, { cols: 1, rows: 1 }, regenMagenta, overlayLabel);
+  if (keyed.fallback) {
+    log(`${overlayLabel} 双背景差分不可用，已用单图键控兜底输出`, 'warn');
+  }
+  const atlas = keyed.canvas;
+  const box = trimAlphaBBox(atlas);
+  if (!box) throw new Error(`「${stateName}」特效抠图后没有前景像素`);
+  const boxW = box.canvas.width;
+  const boxH = box.canvas.height;
+  const out = document.createElement('canvas');
+  out.width = boxW;
+  out.height = boxH;
+  out.getContext('2d').drawImage(atlas, box.x, box.y, boxW, boxH, 0, 0, boxW, boxH);
+  const base64 = out.toDataURL('image/png').split(',')[1];
+  if (!base64 || base64.length < 50) throw new Error(`「${stateName}」特效切图为空`);
+  return {
+    [stateName]: {
+      base64,
+      rect: {
+        x: Math.round(cx + box.x / atlas.width * cw),
+        y: Math.round(cy + box.y / atlas.height * ch),
+        w: Math.max(1, Math.round(boxW / atlas.width * cw)),
+        h: Math.max(1, Math.round(boxH / atlas.height * ch))
+      }
+    }
+  };
+}
+
+// 生成一个 patch 所有「加特效」状态的独立图
+async function generateMemberOverlays(patch, context) {
+  const assets = {};
+  for (const stateName of incrementOverlayStates(patch)) {
+    if (incrementAbort) return null;
+    const got = await generateOverlayIncrementAssets(patch, stateName, context);
+    if (!got) return null;
+    Object.assign(assets, got);
+    await new Promise(r => setTimeout(r, 0));
+  }
+  return assets;
+}
+
+// 并发执行：最多 limit 个任务在途，返回与 items 等长、顺序对齐的结果数组。
+// 单个 worker 抛错不会整体 reject，错误放进对应位置（{ok:true,value} 或 {ok:false,err}）。
+async function mapWithConcurrency(items, limit, worker) {
+  const n = items.length;
+  const results = new Array(n);
+  let cursor = 0;
+  const pool = async () => {
+    while (true) {
+      const i = cursor++;
+      if (i >= n) return;
+      try {
+        results[i] = { ok: true, value: await worker(items[i], i) };
+      } catch (e) {
+        results[i] = { ok: false, err: e };
+      }
+    }
+  };
+  const concurrency = Math.max(1, Math.min(limit || 1, n));
+  await Promise.all(Array.from({ length: concurrency }, pool));
+  return results;
+}
+
+async function runIncrementFamilyTask(family, context) {
+  const members = incrementFamilyMembers(family);
+  const error = incrementFamilyError(members);
+  if (error) {
+    for (const patch of members) patch.status = '套组未生成：' + error;
+    log(`[套组] ${family.name || '未命名'}：${error}`, 'err');
+    renderIncrementPanel();
+    saveTaskState();
+    return false;
+  }
+  // 只有「所有成员都是换外观」的状态才进整图；某个成员是「加特效」的状态按成员单独生成
+  const refStates = (members[0].states || []).filter(s =>
+    members.every(patch => incrementStateMode(patch, s) !== 'overlay')
+  );
+  for (const patch of members) patch.status = '套组整图：等待生成…';
+  renderIncrementPanel();
+
+  let keyed = null;
+  let familyCellAspect = 0; // 套组统一格子比例，精修输出锁定用
+  if (refStates.length) {
+    if (incrementAbort) return false;
+    const aiSuggestion = await suggestFamilyOrnaments(family, members, context);
+    if (incrementAbort) { for (const patch of members) patch.status = '已停止'; return false; }
+    const blockout = buildFamilyAtlasBlockout(members, refStates, context);
+    familyCellAspect = blockout.cellW / Math.max(1, blockout.cellH);
+    try {
+      keyed = await generateFamilyAtlasKeyed(family, members, refStates, blockout, aiSuggestion, context);
+    } catch (e) {
+      for (const patch of members) patch.status = '套组整图失败：' + e.message;
+      log(`[套组] ${family.name || '未命名'} 整图生成失败：${e.message}`, 'err');
+      renderIncrementPanel();
+      saveTaskState();
+      return false;
+    }
+    if (!keyed) { for (const patch of members) patch.status = '已停止'; return false; }
+  } else {
+    log(`[套组] ${family.name || '未命名'} 所有状态都是「加特效」，跳过整图，直接生成特效。`, '');
+  }
+
+  // 套组精修两阶段批处理：先把所有成员的绿图并发出完，再把所有成员的洋红图并发出完，最后抠图。
+  // 对齐「生成流程」整图绿 → 整图洋红的两阶段；单个成员失败只标记该成员，不影响其他成员。
+  const memberOutcome = members.map(() => ({ assets: null, err: null }));
+  if (keyed && !incrementAbort) {
+    // 阶段 1：所有成员绿图并发（上限 INC_GEN_CONCURRENCY）
+    const greenOutcomes = await mapWithConcurrency(members, INC_GEN_CONCURRENCY, async (patch, i) => {
+      if (incrementAbort) return null;
+      const memberRow = extractFamilyMemberRow(keyed, i, refStates.length);
+      const refBase64 = memberRow.toDataURL('image/png').split(',')[1];
+      patch.status = '套组精修（绿底）…';
+      return incrementGreenPhase(patch, context, { states: refStates, extraRefs: [refBase64], refine: true, tier: '2K' });
+    });
+    renderIncrementPanel();
+    if (!incrementAbort) {
+      // 收集绿图成功的成员进入洋红阶段；绿图失败的记录到该成员
+      const withGreen = [];
+      for (let i = 0; i < members.length; i++) {
+        const o = greenOutcomes[i];
+        if (o && o.ok && o.value) withGreen.push({ i, patch: members[i], g: o.value });
+        else if (o && !o.ok) memberOutcome[i].err = o.err;
+      }
+      // 阶段 2：所有成员洋红图并发
+      const magentaOutcomes = await mapWithConcurrency(withGreen, INC_GEN_CONCURRENCY, async (entry) => {
+        if (incrementAbort) throw new Error('aborted');
+        entry.patch.status = '套组精修（洋红底）…';
+        return incrementMagentaPhase(entry.g);
+      });
+      renderIncrementPanel();
+      // 阶段 3：抠图 + 组装（keyAtlasRobust 兜底可能再请求洋红，同样限并发）
+      const toKey = [];
+      for (let k = 0; k < withGreen.length; k++) {
+        const mo = magentaOutcomes[k];
+        if (mo && mo.ok) toKey.push({ i: withGreen[k].i, g: withGreen[k].g, m: mo.value });
+        else if (mo && !mo.ok) memberOutcome[withGreen[k].i].err = mo.err;
+      }
+      const keyOutcomes = await mapWithConcurrency(toKey, INC_GEN_CONCURRENCY, async (entry) => {
+        if (incrementAbort) throw new Error('aborted');
+        return incrementKeyPhase(entry.g, entry.m, { cellAspect: familyCellAspect });
+      });
+      for (let k = 0; k < toKey.length; k++) {
+        const ko = keyOutcomes[k];
+        if (ko && ko.ok) memberOutcome[toKey[k].i].assets = ko.value;
+        else if (ko && !ko.ok) memberOutcome[toKey[k].i].err = ko.err;
+      }
+      renderIncrementPanel();
+    }
+  }
+
+  // 逐成员收尾：合并精修结果 + 补 soloRedraw 状态 + 特效层 + 落盘
+  for (let i = 0; i < members.length; i++) {
+    const patch = members[i];
+    if (incrementAbort) { patch.status = '已停止'; renderIncrementPanel(); saveTaskState(); continue; }
+    let assets = {};
+    let skipRest = false;
+    try {
+      const oc = memberOutcome[i];
+      if (keyed && oc.err) {
+        patch.status = '套组失败：' + oc.err.message;
+        log(`[套组] ${patch.label} 失败：${oc.err.message}`, 'err');
+        skipRest = true;
+      } else {
+        if (oc.assets) Object.assign(assets, oc.assets);
+        if (keyed && !skipRest) {
+          // 该成员是「换外观」、但没进整图的状态（其它成员该状态是特效），单独生成
+          const soloRedraw = patch.states.filter(s =>
+            incrementStateMode(patch, s) !== 'overlay' && refStates.indexOf(s) < 0
+          );
+          if (soloRedraw.length) {
+            patch.status = '套组补状态…';
+            renderIncrementPanel();
+            const extra = await generateSingleIncrementAssets(patch, context, { states: soloRedraw });
+            if (extra) Object.assign(assets, extra);
+            else if (incrementAbort) { patch.status = '已停止'; skipRest = true; }
+          }
+        }
+        if (!skipRest) {
+          const overlays = await generateMemberOverlays(patch, context);
+          if (overlays) Object.assign(assets, overlays);
+          else if (incrementAbort) { patch.status = '已停止'; skipRest = true; }
+        }
+        if (!skipRest && !Object.keys(assets).length) throw new Error('没有生成任何状态图');
+        if (!skipRest) {
+          patch.assets = assets;
+          patch.status = '套组已生成 ' + Object.keys(assets).join('/');
+          log(`[套组] ${patch.label} 完成：` + Object.keys(assets).map(k => `${k} ${assets[k].rect.w}×${assets[k].rect.h}`).join('，'), 'ok');
+        }
+      }
+    } catch (e) {
+      patch.status = '套组失败：' + e.message;
+      log(`[套组] ${patch.label} 失败：${e.message}`, 'err');
+    }
+    renderIncrementPanel();
+    saveTaskState();
+  }
+  return true;
+}
+
 async function generateIncrementAssets() {
   const inc = state.incremental;
   if (!inc.baseBase64) throw new Error('基线图片缺失，请重新扫描');
@@ -6333,156 +7286,47 @@ async function generateIncrementAssets() {
   const ownRefs = incrementStyleList().map(ref => ref && ref.base64).filter(Boolean);
   const styleBase64List = ownRefs.length ? ownRefs : (flowStyle ? [flowStyle.base64] : [inc.baseBase64]);
   const styleSource = ownRefs.length ? 'own' : (flowStyle ? 'flow' : 'base');
-  const controlRef = inc.controlRefBase64 || '';
-  const scaleX = baseImage.naturalWidth / Math.max(1, inc.baseWidth);
-  const scaleY = baseImage.naturalHeight / Math.max(1, inc.baseHeight);
-  let stopped = false;
-  const total = inc.patches.length;
-  const runPatch = async (patch) => {
-    if (incrementAbort) { stopped = true; return; }
-    const item = patch.items[0];
-    if (!item) {
-      patch.status = '没有可生成的区域';
-      return;
-    }
-    const states = patch.states.filter(Boolean);
-    if (!states.length) {
-      patch.status = '至少需要一个状态';
-      return;
-    }
-    let pad = Math.max(4, Math.round(Math.max(item.rect.w, item.rect.h) * 0.15));
-    // 单选/页签：不要把相邻选项裁进来，否则模型会看到多个按钮
-    if (patch.items.length > 1) {
-      const rightNeighbor = patch.items
-        .filter(other => other !== item && other.rect.x >= item.rect.x + item.rect.w)
-        .sort((a, b) => a.rect.x - b.rect.x)[0];
-      if (rightNeighbor) {
-        const gap = rightNeighbor.rect.x - (item.rect.x + item.rect.w);
-        if (gap > 0) pad = Math.min(pad, Math.max(2, Math.floor(gap / 2)));
-      }
-    }
-    const cx = clamp(item.rect.x - pad, 0, inc.baseWidth);
-    const cy = clamp(item.rect.y - pad, 0, inc.baseHeight);
-    const cw = clamp(item.rect.x + item.rect.w + pad, cx + 1, inc.baseWidth) - cx;
-    const ch = clamp(item.rect.y + item.rect.h + pad, cy + 1, inc.baseHeight) - cy;
-    const crop = document.createElement('canvas');
-    crop.width = Math.max(1, Math.round(cw * scaleX));
-    crop.height = Math.max(1, Math.round(ch * scaleY));
-    crop.getContext('2d').drawImage(
-      baseImage, cx * scaleX, cy * scaleY, crop.width, crop.height, 0, 0, crop.width, crop.height
-    );
-    const cropBase64 = crop.toDataURL('image/png').split(',')[1];
-
-    const cellWidth = Math.max(64, Math.round(crop.width * 2));
-    const cellHeight = Math.max(64, Math.round(crop.height * 2));
-    const width = cellWidth * states.length;
-    const height = cellHeight;
-    const aspect = nearestAspect(width, height);
-    const tier = resolutionTier(width, height);
-
-    patch.status = '生成中…';
-    renderIncrementPanel();
-    log(`[增量] ${patch.kind}:${patch.label} 生成 ${states.join('/')}，比例 ${aspect.label}…`);
-    try {
-      const greenBase64 = await API.image(
-        incrementAtlasPrompt(patch, states, {
-          width, height, cellWidth, cellHeight, aspectLabel: aspect.label
-        }, styleSource, !!controlRef, inc.aiDirection, styleBase64List.length),
-        [cropBase64, ...styleBase64List, ...(controlRef ? [controlRef] : [])],
-        { aspect: aspect.label, tier, model: settings.imageModel }
-      );
-      const greenImage = await imageFromBase64(greenBase64);
-      if (incrementAbort) { patch.status = '已停止'; renderIncrementPanel(); saveTaskState(); return; }
-      const actual = greenImage.naturalWidth / greenImage.naturalHeight;
-      if (Math.abs(actual - aspect.ratio) / aspect.ratio > 0.12) {
-        throw new Error(`出图比例不符（期望约 ${aspect.ratio.toFixed(2)}:1，实际 ${actual.toFixed(2)}:1）`);
-      }
-      log(`[增量] ${patch.label} 洋红底版本…`);
-      const magentaBase64 = await API.image(DUAL_BG_PROMPT, [greenBase64], {
-        aspect: aspect.label, tier, model: settings.matteModel
-      });
-      const magentaImage = await imageFromBase64(magentaBase64);
-      if (incrementAbort) { patch.status = '已停止'; renderIncrementPanel(); saveTaskState(); return; }
-      const keyed = dualKeyAtlas(greenImage, magentaImage, { cols: states.length, rows: 1 });
-      if (keyed.normalized) {
-        log(`[增量] 洋红版已按包围盒归一（${keyed.normalized.scaleX.toFixed(2)}× ${keyed.normalized.scaleY.toFixed(2)}×）`, 'ok');
-      }
-      const atlas = keyed.canvas;
-      const cellW = atlas.width / states.length;
-      const cells = states.map((stateName, index) => {
-        const cell = document.createElement('canvas');
-        cell.width = Math.max(1, Math.round(cellW));
-        cell.height = Math.max(1, Math.round(atlas.height));
-        cell.getContext('2d').drawImage(
-          atlas, Math.round(index * cellW), 0, cell.width, cell.height, 0, 0, cell.width, cell.height
-        );
-        return { stateName, cell, box: trimAlphaBBox(cell) };
-      });
-      const validCells = cells.filter(entry => entry.box);
-      if (!validCells.length) throw new Error('抠图后没有前景像素');
-      // 所有状态共用一个包围盒：保证两张状态图里控件本体大小完全一致
-      const ux0 = Math.min(...validCells.map(entry => entry.box.x));
-      const uy0 = Math.min(...validCells.map(entry => entry.box.y));
-      const ux1 = Math.max(...validCells.map(entry => entry.box.x + entry.box.canvas.width));
-      const uy1 = Math.max(...validCells.map(entry => entry.box.y + entry.box.canvas.height));
-      const uw = Math.max(1, Math.round(ux1 - ux0));
-      const uh = Math.max(1, Math.round(uy1 - uy0));
-      if (!isFinite(uw) || !isFinite(uh)) throw new Error('状态图包围盒计算失败');
-      const assets = {};
-      cells.forEach(({ stateName, cell, box }) => {
-        if (!box) return;
-        const shared = document.createElement('canvas');
-        shared.width = uw;
-        shared.height = uh;
-        const boxW = box.canvas.width;
-        const boxH = box.canvas.height;
-        shared.getContext('2d').drawImage(
-          cell, box.x, box.y, boxW, boxH, box.x - ux0, box.y - uy0, boxW, boxH
-        );
-        const sharedBase64 = shared.toDataURL('image/png').split(',')[1];
-        if (!sharedBase64 || sharedBase64.length < 50) {
-          throw new Error(`「${stateName}」切图失败（空图）`);
-        }
-        assets[stateName] = {
-          base64: sharedBase64,
-          rect: {
-            x: Math.round(cx + ux0 / atlas.width * cw),
-            y: Math.round(cy + uy0 / atlas.height * ch),
-            w: Math.max(1, Math.round(uw / atlas.width * cw)),
-            h: Math.max(1, Math.round(uh / atlas.height * ch))
-          }
-        };
-      });
-      patch.assets = assets;
-      patch.status = '已生成 ' + Object.keys(assets).join('/');
-      log(`[增量] ${patch.label} 完成：` +
-          Object.keys(assets).map(key => `${key} ${assets[key].rect.w}×${assets[key].rect.h}`).join('，'), 'ok');
-    } catch (e) {
-      patch.status = '失败：' + e.message;
-      log(`[增量] ${patch.label} 失败：${e.message}`, 'err');
-    }
-    renderIncrementPanel();
-    saveTaskState();
+  const context = {
+    inc, baseImage, styleBase64List, styleSource,
+    controlRef: inc.controlRefBase64 || '',
+    scaleX: baseImage.naturalWidth / Math.max(1, inc.baseWidth),
+    scaleY: baseImage.naturalHeight / Math.max(1, inc.baseHeight)
   };
+  const tasks = [];
+  const grouped = new Set();
+  const families = incrementFamilyList();
+  for (const family of families) {
+    const members = incrementFamilyMembers(family);
+    if (!members.length) continue;
+    tasks.push({ type: 'family', family });
+    for (const patch of members) grouped.add(patch.id);
+  }
+  for (const patch of inc.patches) {
+    if (grouped.has(patch.id)) continue;
+    if (patch.familyId && !families.some(family => family.id === patch.familyId)) patch.familyId = '';
+    if (!patch.familyId) {
+      if (!tasks.some(task => task.type === 'patch' && task.patch.id === patch.id)) tasks.push({ type: 'patch', patch });
+    }
+  }
   let cursor = 0;
   const worker = async () => {
     while (true) {
-      if (incrementAbort) { stopped = true; return; }
+      if (incrementAbort) return;
       const index = cursor++;
-      if (index >= total) return;
-      await runPatch(inc.patches[index]);
+      if (index >= tasks.length) return;
+      const task = tasks[index];
+      if (task.type === 'family') await runIncrementFamilyTask(task.family, context);
+      else await runIndependentIncrementPatch(task.patch, context);
     }
   };
-  const workerCount = Math.max(1, Math.min(INC_GEN_CONCURRENCY, total));
-  if (total) {
-    log(`[增量] 共 ${total} 个部件，${workerCount} 路并发生图（同一部件的绿底→洋红底仍串行）`);
+  const workerCount = Math.max(1, Math.min(INC_GEN_CONCURRENCY, tasks.length));
+  if (tasks.length) {
+    log(`[增量] 共 ${tasks.length} 个生成任务 / ${inc.patches.length} 个部件，${workerCount} 路并发；套组内部按整图→逐成员精修执行。`);
   }
   await Promise.all(Array.from({ length: workerCount }, worker));
-  if (stopped) {
+  if (incrementAbort) {
     for (const patch of inc.patches) {
-      if (!patch.assets || !Object.keys(patch.assets).length) {
-        patch.status = '已停止';
-      }
+      if (!patch.assets || !Object.keys(patch.assets).length) patch.status = '已停止';
     }
     log('[增量] 已按用户要求停止。已完成的素材保留，未完成的需要重新生成。', 'warn');
   }
@@ -6567,7 +7411,7 @@ $('btn-inc-add').onclick = async () => {
 $('btn-inc-clear').onclick = () => {
   state.incremental = {
     baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0,
-    baseBase64: null, origin: null, states: [], patches: [],
+    baseBase64: null, origin: null, states: [], patches: [], families: [],
     styleRefs: [], controlRefBase64: null, controlRefName: ''
   };
   renderIncrementPanel();
@@ -6703,7 +7547,7 @@ $('btn-inc-generate').onclick = async () => {
 $('btn-inc-stop').onclick = () => {
   if (!incrementBusy) return;
   incrementAbort = true;
-  log('收到停止信号，当前 patch 完成后停止…', 'warn');
+  log('收到停止信号，当前网络请求返回后停止；已完成素材会保留。', 'warn');
   $('btn-inc-stop').disabled = true;
 };
 $('btn-inc-apply').onclick = async () => {
@@ -6721,16 +7565,29 @@ $('btn-inc-apply').onclick = async () => {
   renderIncrementPanel();
 };
 $('inc-list').addEventListener('input', event => {
+  const familyElement = event.target.closest('.inc-family');
+  const familyField = event.target.dataset.familyField;
+  if (familyElement && familyField === 'name') {
+    const family = incrementFamilyById(familyElement.dataset.familyId);
+    if (family) family.name = event.target.value;
+    saveTaskState();
+    return;
+  }
   const card = event.target.closest('.inc-card');
   if (!card) return;
   const patch = state.incremental.patches.find(entry => entry.id === card.dataset.id);
   if (!patch) return;
   const field = event.target.dataset.field;
   if (field === 'label') patch.label = event.target.value;
+  if (field === 'qualityColor') {
+    patch.qualityColor = normalizeIncrementColor(event.target.value);
+    invalidateIncrementPatch(patch, '品质色已改，需重新生成', false);
+    updateIncrementResult();
+  }
   if (field === 'notes') {
     patch.notes = event.target.value;
-    patch.assets = {};
-    patch.status = '补充说明已改，需重新生成';
+    delete patch.notesStale;
+    invalidateIncrementPatch(patch, '补充说明已改，需重新生成', false);
     updateIncrementResult();
   }
   if (field === 'states') {
@@ -6738,8 +7595,10 @@ $('inc-list').addEventListener('input', event => {
     if (patch.stateNotes) {
       for (const k of Object.keys(patch.stateNotes)) if (!patch.states.includes(k)) delete patch.stateNotes[k];
     }
-    patch.assets = {};
-    patch.status = '状态已改，需重新生成';
+    if (patch.stateModes) {
+      for (const k of Object.keys(patch.stateModes)) if (!patch.states.includes(k)) delete patch.stateModes[k];
+    }
+    invalidateIncrementPatch(patch, '状态已改，需重新生成', true);
     updateIncrementResult();
   }
   if (field === 'stateNote') {
@@ -6747,8 +7606,7 @@ $('inc-list').addEventListener('input', event => {
     if (!patch.stateNotes) patch.stateNotes = {};
     const v = event.target.value.trim();
     if (v) patch.stateNotes[st] = v; else delete patch.stateNotes[st];
-    patch.assets = {};
-    patch.status = '状态外观已改，需重新生成';
+    invalidateIncrementPatch(patch, '状态外观已改，需重新生成', false);
     updateIncrementResult();
   }
   if (field === 'options') {
@@ -6762,15 +7620,32 @@ $('inc-list').addEventListener('input', event => {
         rect: patch.items[index] ? patch.items[index].rect : patch.region
       }));
     }
+    if (patch.familyId) invalidateIncrementPatch(patch, '套组选项已改，需重新生成', true);
   }
   saveTaskState();
 });
 $('inc-list').addEventListener('change', event => {
-  if (event.target.dataset.field !== 'kind') return;
   const card = event.target.closest('.inc-card');
   if (!card) return;
   const patch = state.incremental.patches.find(entry => entry.id === card.dataset.id);
   if (!patch) return;
+  const field = event.target.dataset.field;
+  if (field === 'family-pick') {
+    if (event.target.checked) incrementFamilySelection.add(patch.id);
+    else incrementFamilySelection.delete(patch.id);
+    renderIncrementPanel();
+    return;
+  }
+  if (field === 'stateMode') {
+    const st = event.target.dataset.state;
+    patch.stateModes = patch.stateModes || {};
+    patch.stateModes[st] = event.target.value;
+    invalidateIncrementPatch(patch, '状态模式已改，需重新生成', true);
+    renderIncrementPanel();
+    saveTaskState();
+    return;
+  }
+  if (field !== 'kind') return;
   const kind = event.target.value;
   if (!INC_KINDS[kind]) return;
   patch.kind = kind;
@@ -6778,8 +7653,13 @@ $('inc-list').addEventListener('change', event => {
   if (patch.stateNotes) {
     for (const k of Object.keys(patch.stateNotes)) if (!patch.states.includes(k)) delete patch.stateNotes[k];
   }
-  patch.assets = {};
-  patch.status = '控件形态已改，需重新生成';
+  if (patch.stateModes) {
+    for (const k of Object.keys(patch.stateModes)) if (!patch.states.includes(k)) delete patch.stateModes[k];
+  }
+  // 类型变了，原补充说明很可能不再适用（如物品框→特效层），标记提示用户用 AI 重新生成
+  if (patch.notes && patch.notes.trim()) patch.notesStale = true;
+  else delete patch.notesStale;
+  invalidateIncrementPatch(patch, '控件形态已改，需重新生成', true);
   if (kind === 'radio' || kind === 'tabs') {
     if (!patch.options.length) {
       patch.options = ['选项1', '选项2', '选项3'];
@@ -6792,9 +7672,59 @@ $('inc-list').addEventListener('change', event => {
   saveTaskState();
 });
 $('inc-list').addEventListener('click', event => {
-  if (event.target.dataset.act !== 'del') return;
+  const action = event.target.dataset.act;
+  if (!action) return;
+  if (action === 'family-create') {
+    try {
+      createIncrementFamilyFromSelection();
+      renderIncrementPanel();
+      saveTaskState();
+    } catch (e) {
+      log('组成套组失败：' + e.message, 'err');
+    }
+    return;
+  }
+  if (action === 'family-dissolve') {
+    const familyElement = event.target.closest('.inc-family');
+    dissolveIncrementFamily(familyElement && incrementFamilyById(familyElement.dataset.familyId));
+    renderIncrementPanel();
+    saveTaskState();
+    return;
+  }
+  if (action === 'ai-notes') {
+    const card = event.target.closest('.inc-card');
+    if (!card) return;
+    const patch = state.incremental.patches.find(entry => entry.id === card.dataset.id);
+    if (!patch || incrementBusy || incAiNotesBusy.has(patch.id)) return;
+    incAiNotesBusy.add(patch.id);
+    patch.status = 'AI 写补充说明中…';
+    renderIncrementPanel();
+    (async () => {
+      try {
+        const text = await suggestPatchNotes(patch);
+        if (text) {
+          patch.notes = text;
+          delete patch.notesStale;
+          invalidateIncrementPatch(patch, 'AI 已生成补充说明，需重新生成', false);
+        } else {
+          patch.status = 'AI 未生成补充说明，请手动填写';
+        }
+      } catch (e) {
+        patch.status = 'AI 写补充说明失败：' + e.message;
+      } finally {
+        incAiNotesBusy.delete(patch.id);
+        renderIncrementPanel();
+        saveTaskState();
+      }
+    })();
+    return;
+  }
+  if (action !== 'del') return;
   const card = event.target.closest('.inc-card');
   if (!card) return;
+  const patch = state.incremental.patches.find(entry => entry.id === card.dataset.id);
+  if (patch) detachIncrementPatchFromFamily(patch);
+  incrementFamilySelection.delete(card.dataset.id);
   state.incremental.patches = state.incremental.patches.filter(entry => entry.id !== card.dataset.id);
   renderIncrementPanel();
   saveTaskState();
@@ -6832,7 +7762,16 @@ async function restoreTaskState() {
     state.layerSplits = Array.isArray(task.layerSplits) ? task.layerSplits : [];
     state.incremental = task.incremental && Array.isArray(task.incremental.patches)
       ? task.incremental
-      : { baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0, baseBase64: null, origin: null, states: [], patches: [], styleRefs: [], controlRefBase64: null, controlRefName: '' };
+      : { baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0, baseBase64: null, origin: null, states: [], patches: [], families: [], styleRefs: [], controlRefBase64: null, controlRefName: '' };
+    if (!Array.isArray(state.incremental.families)) state.incremental.families = [];
+    state.incremental.families = state.incremental.families.filter(family =>
+      family && state.incremental.patches.some(patch => patch.familyId === family.id)
+    );
+    const restoredFamilyIds = new Set(state.incremental.families.map(family => family.id));
+    state.incremental.patches.forEach(patch => {
+      if (!restoredFamilyIds.has(patch.familyId)) patch.familyId = '';
+      patch.qualityColor = String(patch.qualityColor || '').trim();
+    });
     // 兼容旧任务：单个 styleBase64 迁移为多参考列表
     if (!Array.isArray(state.incremental.styleRefs)) state.incremental.styleRefs = [];
     if (state.incremental.styleBase64) {

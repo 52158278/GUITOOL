@@ -1,12 +1,12 @@
 # Game UI Forge 交接卡
 
-更新时间：2026-12-10
+更新时间：2026-12-11
 仓库：https://github.com/52158278/GUITOOL
 当前环境：Windows + Figma 桌面版；桥接端口 8083（本地 Gemini）/ 8084（插件代理）。
 
 ## 一句话状态
 
-主流程第 1～5 步稳定；「可编辑还原」可生成原生层级 + AutoLayout + 组件/实例，支持 2 层复合部件（底框共享组件 + 覆盖层）与三层拆分（底框 + 人物 + 墨框）。独立「增量状态」工具可用（任意 Frame 当基线，按标记生成状态图并就地回填），回填位置/层级已实测通过：可写基线就地嵌入并与原控件重合、原控件隐藏；实例/只读节点则在右侧克隆可写宿主。AI 识别建议支持 `isStateOf` 选中态自动并入父控件，出多状态图集，面板可逐状态编辑外观；风格参考支持多张（最多 4 张，批量上传或从 Figma 选中一键添加）。多项目管理已接入。
+主流程第 1～5 步稳定；「可编辑还原」可生成原生层级 + AutoLayout + 组件/实例，支持 2 层复合部件（底框共享组件 + 覆盖层）与三层拆分（底框 + 人物 + 墨框）。独立「增量状态」工具可用（任意 Frame 当基线，按标记生成状态图并就地回填），回填位置/层级已实测通过：可写基线就地嵌入并与原控件重合、原控件隐藏；实例/只读节点则在右侧克隆可写宿主。AI 识别建议支持 `isStateOf` 选中态自动并入父控件，出多状态图集，面板可逐状态编辑外观；风格参考支持多张（最多 4 张，批量上传或从 Figma 选中一键添加）。多项目管理已接入。套组精修改为两阶段并发（先全绿、再全洋红，上限 5 路），双背景抠图失败自动重试/兜底，不再因「两版前景尺寸不一致」整轮崩溃。套组出图比例锁定到成员格子比例：贴边的方形格子不再被裁切压成横宽/竖长，模型偶发画歪的 silhouette 也会被 contain 回格子比例，回填比例稳定对齐交互网格。
 
 ## 明天换电脑先做
 
@@ -105,6 +105,24 @@
 - `API.fetch` 对 429 自动退避重试（优先 `Retry-After`，否则 1.5s/3s/6s），最多 3 次；只重试 429，避免重复扣费。
 - 日志新增「共 N 个部件，5 路并发生图（同一部件的绿底→洋红底仍串行）」。
 
+### 12-11 套组精修两阶段并发 + 抠图失败兜底
+
+- 套组精修（`runIncrementFamilyTask`）改为两阶段批处理，对齐「生成流程」整图绿 → 整图洋红的节奏：
+  - 阶段 1：套组所有成员的绿图并发出完（上限 `INC_GEN_CONCURRENCY = 5`）。
+  - 阶段 2：所有成员的洋红图并发出完（仅绿图成功的成员；绿图失败的不再发洋红，不浪费额度）。
+  - 阶段 3：逐成员抠图 + 切 cell + 组装（`keyAtlasRobust` 兜底可能再请求洋红，同样限并发）。
+  - 单成员失败只标记该成员，不阻断其他成员；4 成员套组从「绿→绿洋红→蓝→蓝洋红…」8 轮串行降为「全绿→全洋红」2 轮并发。
+- 为支持两阶段，把 `generateSingleIncrementAssets` 拆成 `incrementGreenPhase` / `incrementMagentaPhase` / `incrementKeyPhase` 三个可复用阶段；独立部件、soloRedraw 仍按原顺序串起三阶段，行为不变。
+- 新增 `mapWithConcurrency(items, limit, worker)`：限并发、顺序对齐、单任务错误隔离（错误进 `err` 字段，不整体 reject）。
+- 抠图失败兜底：`dualKeyAtlas` 抛「两版前景尺寸不一致，可能被模型重画」时，原来套组/增量/特效三处裸调无 try/catch → 整轮崩溃；现统一走 `keyAtlasRobust`：失败 → 重生洋红版重试一次 → 仍失败退 `singleKeyAtlas` 单图键控，与生成流程 `extractAtlasAssets` 既有的 try/catch→单图兜底对齐。
+- 修复套组/增量洋红版 `letterboxImage` 补边误用默认绿 `#00FF00`，改为 `#FF00FF`。
+- 修复 `getImageData: source image width is 0`：`dualKeyAtlas` 读 `greenImage.naturalWidth`，但增量/套组传入的是 letterbox 后的 canvas（无 `naturalWidth`）→ undefined → 宽 0。新增 `sourceDimensions(src)` 兼容层（img 用 naturalWidth/Height，canvas 用 width/height），`canvasFromImage`/`dimsForRatio`/`letterboxImage`/`dualKeyAtlas` 全部切换并加零尺寸守卫。
+- 修复增量面板复选框被全局 `input { width:100% }` 撑到 199px、把 kind 下拉和删除按钮挤出可视区：加 `.row > input[type=checkbox] { width:auto; flex:0 0 auto }`，首行 `flex-wrap:wrap`，kind 下拉改 `flex:0 1 92px; min-width:64px`。
+- **修复套组出图比例与交互网格不符（蓝/紫被画成竖长）**：
+  - 根因 1：`buildIncrementCrop` 贴基线边界时用单轴 `clamp`，把方形格子的一边 pad 裁掉、另一边保留 → crop 比例从 1.0 漂到 ~1.10（横宽），整图 blockout / 精修参考 / 请求比例全部偏离方形，模型自然画歪。改为**整体等比缩进**（`fit = min(1, availW/cw0, availH/ch0)`），冻结 `item.rect` 原始比例；非方形控件（如宽按钮）保持原比例不变。
+  - 根因 2：最终资源 rect 取键控前景包围盒（`uw/uh`），模型一旦把 silhouette 画竖就跟着竖。`incrementKeyPhase` 新增可选 `cellAspect`：把键控内容 **contain 进同比例画布**（透明边居中），rect **同比例居中扩出并夹回基线**，锁定输出格子比例不随模型漂移。套组阶段 3 传入家族统一格子比例 `blockout.cellW/cellH`；独立部件 / soloRedraw 不传 → 行为不变。
+- 验证：内联脚本语法解析通过（`Parsed 1 inline script(s)`）。浏览器实测并发（提取真实 `mapWithConcurrency` + 模拟两阶段）6 成员 / 上限 5 → 最大在途 5、所有绿图请求先于任何洋红请求、单成员绿图失败不发洋红且不阻断他人、结果顺序对齐，全部 PASS。比例修复用真实源码桩测 7/7 PASS：贴顶边方形 crop 52×52=1.000（修复前 1.130）、宽按钮保持 1.926、模型画竖内容(31×45)+lock=1 → 输出 23×23 方形、无 lock 仍 16×23 竖（对照）、内容本方形时零改动、竖内容+lock=2 → 锁到 2.04。
+
 ## 待办（按优先级）
 
 1. **验证多风格参考**：批量上传 + Figma 选中添加，确认多张按序传入生图与 AI 识别、旧任务迁移正常。
@@ -128,7 +146,9 @@
 
 ```powershell
 node --check plugin/code.js
-# 提取 ui.html 内联 <script> 后 node --check
+# 校验 ui.html 内联 <script> 语法（在 f:\GUITOOL 下执行）：
+node -e "const fs=require('fs'); const html=fs.readFileSync('plugin/ui.html','utf8'); const scripts=[...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)]; scripts.forEach((m,i)=>{ new Function(m[1]); }); console.log('Parsed '+scripts.length+' inline script(s)');"
+# 期望输出：Parsed 1 inline script(s)
 ```
 
 ## 坑 / 注意
