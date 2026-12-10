@@ -96,6 +96,15 @@
 - 修复 `ReferenceError: 'placedBeside' is not defined`：回填 handler 的 `return` 引用了从未声明的变量，发生在结果已生成之后，所以画面正常但日志报失败。改为返回已有的 `placeNextTo`（`placedBeside: placeNextTo`），旁置提示逻辑不变。
 - 说明：`plugin-multiref/` 是本次改动的临时测试副本，`plugin/` 已覆盖为最终版本，副本可按需删除。
 
+### 12-10 生图提速（5 路并发 + 上传缓存 + 429 重试）
+
+- 排查结论：慢是插件自身串行 + 重复上传造成的，不是 8084 代理排队；`/v1/skills/guide` 与路由表只写「429 限流需退避重试」，未公布并发上限。
+- `generateIncrementAssets` 改为 patch 级 worker 池，`INC_GEN_CONCURRENCY = 5`：不同部件同时生图；同一部件内绿底→洋红底仍串行（洋红依赖绿底）；「⏹ 停止」语义不变（不再发新 patch，已在途的完成）。
+- `API.uploadReference` 增加内容缓存与在途 Promise 复用：同一会话同一张图只上传一次，多个并发 patch、绿底→洋红底都复用同一个 URL；上限 200 条。
+- `API.image` 参考图改为 `Promise.all` 并行上传，`images` 顺序保持不变。
+- `API.fetch` 对 429 自动退避重试（优先 `Retry-After`，否则 1.5s/3s/6s），最多 3 次；只重试 429，避免重复扣费。
+- 日志新增「共 N 个部件，5 路并发生图（同一部件的绿底→洋红底仍串行）」。
+
 ## 待办（按优先级）
 
 1. **验证多风格参考**：批量上传 + Figma 选中添加，确认多张按序传入生图与 AI 识别、旧任务迁移正常。

@@ -108,6 +108,8 @@ X-Schedule-Strategy: cost_first
 
 同步调用通常阻塞 40–50 秒，本地代理超时为 5 分钟。结果取 `data[0].original_url || data[0].url || data[0].b64_json`，并打印 `usage.cost_rmb` / `usage.balance_rmb`。插件通过 `/guf/fetch-image?url=...` 取回 CDN 图片，避免 Figma 域名/CORS 限制。
 
+并发：`/v1/skills/guide` 与路由表只说明 429 需退避重试，未公布具体并发上限。插件按 5 路并发 patch 生图（同一 patch 内绿底→洋红底串行），429 按 `Retry-After` 或 1.5s/3s/6s 指数退避，最多 3 次。
+
 若未来改为真异步：`POST /api/v1/model-runtime/invoke`（`model_id/modality/operation/params`），轮询 `GET /v1/tasks/{task_id}` 到 `is_final=true`，结果取 `output_url`；失败不得重复提交造成重复扣费。
 
 ## 计费注意

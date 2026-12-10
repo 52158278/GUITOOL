@@ -533,35 +533,48 @@ const API = {
   get base() { return settings.base.replace(/\/$/, ''); },
   get key() { return settings.key; },
   get isSansi() { return settings.provider === 'sansi'; },
-  async fetch(path, options = {}) {
+  async fetch(path, options = {}, retry = {}) {
     const headers = { ...(options.headers || {}) };
     if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
     if (!this.isSansi) headers.Authorization = 'Bearer ' + this.key;
     const root = this.isSansi ? this.base + '/sansi' : this.base;
-    let resp;
-    try {
-      resp = await fetch(root + path, { ...options, headers });
-    } catch (e) {
-      const message = this.isSansi
-        ? '【网络连接失败】连不上本地安全代理 ' + this.base +
-          '。请运行 server/启动后端.bat；叁思Ai 密钥应放在 server/.env。'
-        : '【网络连接失败】请求根本没发出去：① 后端没启动；② http 被 mixed-content 拦截；③ CORS 被拦。';
-      throw new Error(message + '\n原始错误：' + e.message);
+    const maxAttempts = retry.maxAttempts || 3;
+    for (let attempt = 1; ; attempt++) {
+      let resp;
+      try {
+        resp = await fetch(root + path, { ...options, headers });
+      } catch (e) {
+        const message = this.isSansi
+          ? '【网络连接失败】连不上本地安全代理 ' + this.base +
+            '。请运行 server/启动后端.bat；叁思Ai 密钥应放在 server/.env。'
+          : '【网络连接失败】请求根本没发出去：① 后端没启动；② http 被 mixed-content 拦截；③ CORS 被拦。';
+        throw new Error(message + '\n原始错误：' + e.message);
+      }
+      // 429 只说明被限流（请求未执行），退避后重试不会重复扣费
+      if (resp.status === 429 && attempt < maxAttempts) {
+        const retryAfter = Number(resp.headers.get('Retry-After'));
+        const wait = isFinite(retryAfter) && retryAfter > 0
+          ? retryAfter * 1000
+          : Math.min(15000, 1500 * Math.pow(2, attempt - 1));
+        log(`[限流] 请求过快（429），${Math.round(wait / 1000)}s 后第 ${attempt + 1} 次尝试…`, 'warn');
+        await new Promise(resolve => setTimeout(resolve, wait));
+        continue;
+      }
+      if (!resp.ok) {
+        const body = (await resp.text()).slice(0, 500);
+        const hints = {
+          401: 'API Key 错误或失效 → 叁思Ai 检查 server/.env，本地 Gemini 检查插件设置',
+          402: '账户可用余额不足 → 请充值后再试',
+          403: '没有权限 → 检查密钥或后端 cookie',
+          404: '接口或模型不存在 → 用 /v1/skills/models 核对实时模型名',
+          429: '请求被限流 → 重试 ' + maxAttempts + ' 次仍失败，请降低生图并发数'
+        };
+        throw new Error('【后端错误 ' + resp.status + '】' + (hints[resp.status] || '') + '\n' + body);
+      }
+      return resp;
     }
-    if (!resp.ok) {
-      const body = (await resp.text()).slice(0, 500);
-      const hints = {
-        401: 'API Key 错误或失效 → 叁思Ai 检查 server/.env，本地 Gemini 检查插件设置',
-        402: '账户可用余额不足 → 请充值后再试',
-        403: '没有权限 → 检查密钥或后端 cookie',
-        404: '接口或模型不存在 → 用 /v1/skills/models 核对实时模型名',
-        429: '请求被限流 → 按 Retry-After 退避后重试'
-      };
-      throw new Error('【后端错误 ' + resp.status + '】' + (hints[resp.status] || '') + '\n' + body);
-    }
-    return resp;
   },
   async chat(model, messages) {
     const body = { model, messages };
@@ -574,13 +587,37 @@ const API = {
     logSansiUsage(data.usage, '对话');
     return data.choices[0].message.content;
   },
+  // 同一次会话内同一张参考图只上传一次：并发 patch、绿底→洋红底都会复用同一个 URL
+  uploadCache: new Map(),
+  uploadInFlight: new Map(),
+  refCacheKey(base64) {
+    if (!base64) return '';
+    const mid = Math.max(0, Math.floor(base64.length / 2) - 100);
+    return base64.length + '|' + base64.slice(0, 200) + '|' +
+      base64.slice(mid, mid + 200) + '|' + base64.slice(-200);
+  },
   async uploadReference(base64, index) {
-    const form = new FormData();
-    form.append('file', base64ToBlob(base64), `reference-${index + 1}.png`);
-    const resp = await this.fetch('/v1/files', { method: 'POST', body: form });
-    const data = await resp.json();
-    if (!data.url) throw new Error('参考图上传失败：' + JSON.stringify(data));
-    return data.url;
+    const key = this.refCacheKey(base64);
+    if (this.uploadCache.has(key)) return this.uploadCache.get(key);
+    if (this.uploadInFlight.has(key)) return this.uploadInFlight.get(key);
+    const task = (async () => {
+      const form = new FormData();
+      form.append('file', base64ToBlob(base64), `reference-${index + 1}.png`);
+      const resp = await this.fetch('/v1/files', { method: 'POST', body: form });
+      const data = await resp.json();
+      if (!data.url) throw new Error('参考图上传失败：' + JSON.stringify(data));
+      this.uploadCache.set(key, data.url);
+      if (this.uploadCache.size > 200) {
+        this.uploadCache.delete(this.uploadCache.keys().next().value);
+      }
+      return data.url;
+    })();
+    this.uploadInFlight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      this.uploadInFlight.delete(key);
+    }
   },
   async downloadImage(url) {
     const resp = await fetch(this.base + '/guf/fetch-image?url=' + encodeURIComponent(url));
@@ -606,10 +643,10 @@ const API = {
     }
 
     const model = options.model || settings.imageModel || DEFAULT_IMAGE_MODEL;
-    const imageUrls = [];
-    for (let i = 0; i < references.length; i++) {
-      imageUrls.push(await this.uploadReference(references[i], i));
-    }
+    // 多张参考图并行上传（已有缓存时直接复用，上传顺序不影响 images 顺序）
+    const imageUrls = await Promise.all(
+      references.map((base64, i) => this.uploadReference(base64, i))
+    );
     const tier = options.tier || '1K';
     const requestedAspect = options.aspect || '1:1';
     const body = {
@@ -6285,6 +6322,9 @@ Output about ${output.aspectLabel} (${output.width}x${output.height}px, each cel
 // 判断字符串是否含中文字符
 function hasCnChars(s) { return /[\u4e00-\u9fff]/.test(s); }
 
+// 同一时间最多几个部件并发生图（叁思未公布并发上限，遇到 429 会自动退避重试）
+const INC_GEN_CONCURRENCY = 5;
+
 async function generateIncrementAssets() {
   const inc = state.incremental;
   if (!inc.baseBase64) throw new Error('基线图片缺失，请重新扫描');
@@ -6297,17 +6337,18 @@ async function generateIncrementAssets() {
   const scaleX = baseImage.naturalWidth / Math.max(1, inc.baseWidth);
   const scaleY = baseImage.naturalHeight / Math.max(1, inc.baseHeight);
   let stopped = false;
-  for (const patch of inc.patches) {
-    if (incrementAbort) { stopped = true; break; }
+  const total = inc.patches.length;
+  const runPatch = async (patch) => {
+    if (incrementAbort) { stopped = true; return; }
     const item = patch.items[0];
     if (!item) {
       patch.status = '没有可生成的区域';
-      continue;
+      return;
     }
     const states = patch.states.filter(Boolean);
     if (!states.length) {
       patch.status = '至少需要一个状态';
-      continue;
+      return;
     }
     let pad = Math.max(4, Math.round(Math.max(item.rect.w, item.rect.h) * 0.15));
     // 单选/页签：不要把相邻选项裁进来，否则模型会看到多个按钮
@@ -6351,7 +6392,7 @@ async function generateIncrementAssets() {
         { aspect: aspect.label, tier, model: settings.imageModel }
       );
       const greenImage = await imageFromBase64(greenBase64);
-      if (incrementAbort) { patch.status = '已停止'; break; }
+      if (incrementAbort) { patch.status = '已停止'; renderIncrementPanel(); saveTaskState(); return; }
       const actual = greenImage.naturalWidth / greenImage.naturalHeight;
       if (Math.abs(actual - aspect.ratio) / aspect.ratio > 0.12) {
         throw new Error(`出图比例不符（期望约 ${aspect.ratio.toFixed(2)}:1，实际 ${actual.toFixed(2)}:1）`);
@@ -6361,7 +6402,7 @@ async function generateIncrementAssets() {
         aspect: aspect.label, tier, model: settings.matteModel
       });
       const magentaImage = await imageFromBase64(magentaBase64);
-      if (incrementAbort) { patch.status = '已停止'; break; }
+      if (incrementAbort) { patch.status = '已停止'; renderIncrementPanel(); saveTaskState(); return; }
       const keyed = dualKeyAtlas(greenImage, magentaImage, { cols: states.length, rows: 1 });
       if (keyed.normalized) {
         log(`[增量] 洋红版已按包围盒归一（${keyed.normalized.scaleX.toFixed(2)}× ${keyed.normalized.scaleY.toFixed(2)}×）`, 'ok');
@@ -6422,7 +6463,21 @@ async function generateIncrementAssets() {
     }
     renderIncrementPanel();
     saveTaskState();
+  };
+  let cursor = 0;
+  const worker = async () => {
+    while (true) {
+      if (incrementAbort) { stopped = true; return; }
+      const index = cursor++;
+      if (index >= total) return;
+      await runPatch(inc.patches[index]);
+    }
+  };
+  const workerCount = Math.max(1, Math.min(INC_GEN_CONCURRENCY, total));
+  if (total) {
+    log(`[增量] 共 ${total} 个部件，${workerCount} 路并发生图（同一部件的绿底→洋红底仍串行）`);
   }
+  await Promise.all(Array.from({ length: workerCount }, worker));
   if (stopped) {
     for (const patch of inc.patches) {
       if (!patch.assets || !Object.keys(patch.assets).length) {
