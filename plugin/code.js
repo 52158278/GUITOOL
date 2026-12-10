@@ -652,7 +652,7 @@ async function applyIncrementPatches(msg) {
     names: created.map(entry => entry.name),
     resultFrameId: created[0].id,
     resultFrameName: created.length === 1 ? created[0].name : created.map(entry => entry.name).join('、'),
-    placedBeside
+    placedBeside: placeNextTo
   };
 }
 

@@ -381,11 +381,13 @@
     </div>
     <div class="muted">先扫描基线，再点「AI 识别建议」：大模型看图+方向提示自动填控件分类（可改）。方向里的材质/光效/颜色要求也会直接约束出图，优先级高于风格参考。</div>
     <div class="row" style="margin-top:4px">
-      <button id="btn-inc-style" class="ghost" style="flex:1">风格参考：未选择（会用基线灰块）</button>
-      <button id="btn-inc-style-clear" class="ghost" disabled>×</button>
+      <button id="btn-inc-style-add" class="ghost" style="flex:1">＋ 上传风格参考（可多选）</button>
+      <button id="btn-inc-style-figma" class="ghost">从 Figma 选中添加</button>
+      <button id="btn-inc-style-clear" class="ghost" disabled>清空</button>
     </div>
-    <input id="inc-style-file" type="file" accept="image/*" style="display:none">
-    <div class="muted">生图配色/材质/装饰以这张为准；不选则只参照基线（灰块会被照抄）。</div>
+    <input id="inc-style-file" type="file" accept="image/*" multiple style="display:none">
+    <div id="inc-style-list" style="font-size:11px;margin-top:2px"></div>
+    <div class="muted">支持多张，按 #1 → #N 顺序作为风格参考；不选则复用流程参考或只参照基线（灰块会被照抄）。</div>
     <div class="row">
       <button id="btn-inc-control" class="ghost" style="flex:1">控件参考（可选）：未选择</button>
       <button id="btn-inc-control-clear" class="ghost" disabled>×</button>
@@ -767,7 +769,7 @@ const state = {
   cleanedBackup: {},     // name → 清理前 base64，撤销清理框体用
   layerSplits: [],       // S2 拆分预览：{component, baseName, overlayName, overlayBase64, diff...}
   // 第 6 步：增量交互状态。patch={id,kind,label,region,items,states,options,assets,...}
-  incremental: { baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0, baseBase64: null, origin: null, states: [], patches: [], styleBase64: null, styleName: '', controlRefBase64: null, controlRefName: '' },
+  incremental: { baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0, baseBase64: null, origin: null, states: [], patches: [], styleRefs: [], controlRefBase64: null, controlRefName: '' },
   project: { id: '', name: '' }, // 当前项目；空 id 时退回旧单文件
   loadedFromSlim: false, // 是否从轻量备份恢复；为 true 时不得覆盖完整任务文件
   slimWarned: false
@@ -881,7 +883,7 @@ async function resetWorkspace() {
     incremental: {
       baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0,
       baseBase64: null, origin: null, states: [], patches: [],
-      styleBase64: null, styleName: '', controlRefBase64: null, controlRefName: ''
+      styleRefs: [], controlRefBase64: null, controlRefName: ''
     },
     loadedFromSlim: false, slimWarned: false
   });
@@ -5697,14 +5699,30 @@ function collectIncrementPatches(node, out, depth) {
   (node.children || []).forEach(kid => collectIncrementPatches(kid, out, depth + 1));
 }
 
+const INC_STYLE_REF_LIMIT = 4;
+
+function incrementStyleList() {
+  const inc = state.incremental;
+  if (!Array.isArray(inc.styleRefs)) inc.styleRefs = [];
+  return inc.styleRefs;
+}
+
 function renderIncrementStyle() {
   const inc = state.incremental;
+  const refs = incrementStyleList();
   const fallback = (state.styleReferences || []).find(ref => ref && ref.base64);
-  const own = !!inc.styleBase64;
-  $('btn-inc-style').textContent = own
-    ? '风格参考：' + (inc.styleName || '已选择')
-    : (fallback ? '风格参考：复用流程参考 #1' : '风格参考：未选择（会用基线灰块）');
-  $('btn-inc-style-clear').disabled = !own;
+  const list = $('inc-style-list');
+  if (list) {
+    list.innerHTML = refs.length
+      ? refs.map((ref, i) => `<div class="row" style="align-items:center;margin:2px 0;gap:4px">
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">#${i + 1} ${incEsc(ref.name || '参考图')}</span>
+          <button class="ghost" data-inc-ref-del="${incEsc(ref.id)}" style="padding:0 5px" title="移除">×</button>
+        </div>`).join('')
+      : `<div class="muted">${fallback ? '未添加，将复用流程参考 #1' : '未添加，将只参照基线（灰块可能被照抄）'}</div>`;
+  }
+  $('btn-inc-style-clear').disabled = !refs.length;
+  $('btn-inc-style-figma').disabled = refs.length >= INC_STYLE_REF_LIMIT;
+  $('btn-inc-style-add').disabled = refs.length >= INC_STYLE_REF_LIMIT;
   $('btn-inc-control').textContent = inc.controlRefBase64
     ? '控件参考：' + (inc.controlRefName || '已选择')
     : '控件参考（可选）：未选择';
@@ -5748,15 +5766,16 @@ function flattenIncrementStructure(node, out, counter) {
   }
 }
 
-function incrementAIUserPrompt(direction, nodes, hasStyleRef) {
+function incrementAIUserPrompt(direction, nodes, styleCount) {
   const nodeLines = nodes.map(n =>
     `#${n.index} ${n.name} | ${n.type} | (${n.x},${n.y}) ${n.w}x${n.h}${n.fill ? ' | fill ' + n.fill : ''}`
   ).join('\n');
-  const styleIntro = hasStyleRef
-    ? `我会给你两张图：第一张是游戏 UI 基线图，第二张是目标风格参考图。同时给你基线图里所有图层的编号清单（编号、名称、类型、坐标、尺寸、填充色）。`
+  const hasStyle = Number(styleCount) > 0;
+  const styleIntro = hasStyle
+    ? `我会给你 ${1 + Number(styleCount)} 张图：第一张是游戏 UI 基线图，后面 ${styleCount} 张是目标风格参考图（按优先级排列，#1 最重要）。同时给你基线图里所有图层的编号清单（编号、名称、类型、坐标、尺寸、填充色）。`
     : `我会给你一张游戏 UI 的基线图，以及这张图里所有图层的编号清单（编号、名称、类型、坐标、尺寸、填充色）。`;
-  const styleRule = hasStyleRef
-    ? `【重要】第二张图是目标风格参考。你写 appearanceNote 时，每个控件的造型、材质、色调、发光、装饰细节都要主动对齐这张风格参考图的视觉语言，不要只凭基线图写中性描述。比如风格参考是金色华丽风，普通格也要写成金色金属质感而不是灰色。`
+  const styleRule = hasStyle
+    ? `【重要】第二张起是目标风格参考。你写 appearanceNote 时，每个控件的造型、材质、色调、发光、装饰细节都要主动对齐这些风格参考的视觉语言（以第一张为主，其余补充），不要只凭基线图写中性描述。比如风格参考是金色华丽风，普通格也要写成金色金属质感而不是灰色。`
     : '';
   return `你是一名游戏 UI 拆解助手。${styleIntro}
 
@@ -5883,14 +5902,15 @@ async function runIncrementAISuggest() {
   flattenIncrementStructure(inc.structure, nodes, counter);
   if (!nodes.length) throw new Error('基线没有可识别的图层节点');
   const capped = nodes.slice(0, 80);
-  const hasStyle = !!inc.styleBase64;
-  log(`正在让 ${settings.analyzeModel} 识别增量控件：${capped.length} 个候选节点${direction ? '，方向提示：' + direction : ''}${hasStyle ? '，含风格参考图' : ''}…`);
+  const styleRefsForAI = incrementStyleList().map(ref => ref && ref.base64).filter(Boolean);
+  const hasStyle = styleRefsForAI.length > 0;
+  log(`正在让 ${settings.analyzeModel} 识别增量控件：${capped.length} 个候选节点${direction ? '，方向提示：' + direction : ''}${hasStyle ? `，含 ${styleRefsForAI.length} 张风格参考图` : ''}…`);
   const content = [
-    { type: 'text', text: incrementAIUserPrompt(direction, capped, hasStyle) },
+    { type: 'text', text: incrementAIUserPrompt(direction, capped, styleRefsForAI.length) },
     { type: 'image_url', image_url: { url: 'data:image/png;base64,' + inc.baseBase64 } }
   ];
-  if (hasStyle) {
-    content.push({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + inc.styleBase64 } });
+  for (const base64 of styleRefsForAI) {
+    content.push({ type: 'image_url', image_url: { url: 'data:image/png;base64,' + base64 } });
   }
   const raw = await API.chat(settings.analyzeModel, [{ role: 'user', content }]);
   let data;
@@ -6182,7 +6202,7 @@ function trimAlphaBBox(canvas) {
   return { canvas: out, x: xmin, y: ymin };
 }
 
-function incrementAtlasPrompt(patch, states, output, styleSource, hasControlRef, globalDirection) {
+function incrementAtlasPrompt(patch, states, output, styleSource, hasControlRef, globalDirection, styleCountArg) {
   // 兼容旧数据：优先 notes；否则把旧 shape/stateHint 拼起来
   const notesRaw = String(patch.notes || '').trim()
     || [patch.shape, patch.stateHint].map(s => String(s || '').trim()).filter(Boolean).join('；');
@@ -6203,16 +6223,21 @@ function incrementAtlasPrompt(patch, states, output, styleSource, hasControlRef,
   const perState = perStateLines.length
     ? `PER-STATE APPEARANCE — each cell must match its own state's description below (HIGHEST PRIORITY for how that cell looks; overrides the default SUPPLEMENTARY NOTES for that cell):\n${perStateLines.join('\n')}`
     : '';
+  // 多张风格参考：按顺序说明，第一张为主，其余补充细节
+  const styleCount = Math.max(1, Number(styleCountArg) || 1);
+  const styleImages = styleCount > 1
+    ? `Images 2-${1 + styleCount}: ${styleCount} art-direction references of the same game, ordered by priority (#1 is primary). Take palette, metal trim, bevels, ornament language and light direction mainly from #1; use the remaining images to refine silhouette, material and ornament details.`
+    : `Image 2: ${styleSource === 'base'
+        ? 'the full existing UI of the same game, used ONLY for palette, materials, lighting and ornament language.'
+        : 'art-direction reference of the same game: palette, metal trim, bevels, ornament language, light direction, level of detail.'}`;
 
   return `
 You are a senior game-UI artist producing a state sheet for exactly ONE existing control.
 
 Images:
 - Image 1: placement crop from the game UI. It is a flat gray blockout, NOT the final art. It defines ONLY the footprint: position, width, height, corner radius and alignment.
-- Image 2: ${styleSource === 'base'
-    ? 'the full existing UI of the same game, used ONLY for palette, materials, lighting and ornament language.'
-    : 'art-direction reference of the same game: palette, metal trim, bevels, ornament language, light direction, level of detail.'}${hasControlRef ? `
-- Image 3: a real existing control of the same role from this game. Its OUTER SHAPE and silhouette are the primary source of truth — reuse them, only re-fit to Image 1's footprint. Its materials, trim, gems and ornaments are reference only; SUPPLEMENTARY NOTES / GLOBAL DIRECTION decide whether to keep, simplify or remove them.` : ''}
+- ${styleImages}${hasControlRef ? `
+- Image ${2 + styleCount}: a real existing control of the same role from this game. Its OUTER SHAPE and silhouette are the primary source of truth — reuse them, only re-fit to Image 1's footprint. Its materials, trim, gems and ornaments are reference only; SUPPLEMENTARY NOTES / GLOBAL DIRECTION decide whether to keep, simplify or remove them.` : ''}
 
 TASK: ${states.length <= 1
     ? `draw exactly ONE game-UI part (${INC_KINDS[patch.kind].label}) in a single cell, on a flat SOLID #00FF00 background.`
@@ -6265,8 +6290,9 @@ async function generateIncrementAssets() {
   if (!inc.baseBase64) throw new Error('基线图片缺失，请重新扫描');
   const baseImage = await imageFromBase64(inc.baseBase64);
   const flowStyle = (state.styleReferences || []).find(ref => ref && ref.base64);
-  const styleBase64 = inc.styleBase64 || (flowStyle && flowStyle.base64) || inc.baseBase64;
-  const styleSource = inc.styleBase64 ? 'own' : (flowStyle ? 'flow' : 'base');
+  const ownRefs = incrementStyleList().map(ref => ref && ref.base64).filter(Boolean);
+  const styleBase64List = ownRefs.length ? ownRefs : (flowStyle ? [flowStyle.base64] : [inc.baseBase64]);
+  const styleSource = ownRefs.length ? 'own' : (flowStyle ? 'flow' : 'base');
   const controlRef = inc.controlRefBase64 || '';
   const scaleX = baseImage.naturalWidth / Math.max(1, inc.baseWidth);
   const scaleY = baseImage.naturalHeight / Math.max(1, inc.baseHeight);
@@ -6320,8 +6346,8 @@ async function generateIncrementAssets() {
       const greenBase64 = await API.image(
         incrementAtlasPrompt(patch, states, {
           width, height, cellWidth, cellHeight, aspectLabel: aspect.label
-        }, styleSource, !!controlRef, inc.aiDirection),
-        controlRef ? [cropBase64, styleBase64, controlRef] : [cropBase64, styleBase64],
+        }, styleSource, !!controlRef, inc.aiDirection, styleBase64List.length),
+        [cropBase64, ...styleBase64List, ...(controlRef ? [controlRef] : [])],
         { aspect: aspect.label, tier, model: settings.imageModel }
       );
       const greenImage = await imageFromBase64(greenBase64);
@@ -6487,34 +6513,79 @@ $('btn-inc-clear').onclick = () => {
   state.incremental = {
     baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0,
     baseBase64: null, origin: null, states: [], patches: [],
-    styleBase64: null, styleName: '', controlRefBase64: null, controlRefName: ''
+    styleRefs: [], controlRefBase64: null, controlRefName: ''
   };
   renderIncrementPanel();
   saveTaskState(true);
   log('已清除增量状态。');
 };
-$('btn-inc-style').onclick = () => $('inc-style-file').click();
+function addIncrementStyleRefs(items) {
+  const refs = incrementStyleList();
+  const room = INC_STYLE_REF_LIMIT - refs.length;
+  if (room <= 0) { log(`风格参考最多 ${INC_STYLE_REF_LIMIT} 张`, 'err'); return 0; }
+  const accepted = items.filter(item => item && item.base64).slice(0, room);
+  for (const item of accepted) {
+    refs.push({
+      id: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()),
+      name: item.name || '参考图',
+      base64: item.base64
+    });
+  }
+  renderIncrementStyle();
+  saveTaskState();
+  return accepted.length;
+}
+
+$('btn-inc-style-add').onclick = () => $('inc-style-file').click();
 $('inc-style-file').onchange = async event => {
-  const file = (event.target.files || [])[0];
+  const files = Array.from(event.target.files || []);
   event.target.value = '';
-  if (!file) return;
-  if (!file.type.startsWith('image/')) {
-    log('风格参考需要图片文件', 'err');
+  if (!files.length) return;
+  const items = [];
+  for (const file of files) {
+    if (!file.type.startsWith('image/')) continue;
+    try {
+      items.push({ name: file.name, base64: await fileToBase64(file) });
+    } catch (e) {
+      log('读取风格参考图失败：' + e.message, 'err');
+    }
+  }
+  const added = addIncrementStyleRefs(items);
+  if (added) log(`已添加 ${added} 张增量风格参考（${state.incremental.styleRefs.length}/${INC_STYLE_REF_LIMIT}）`, 'ok');
+};
+$('btn-inc-style-figma').onclick = async () => {
+  const refs = incrementStyleList();
+  if (refs.length >= INC_STYLE_REF_LIMIT) {
+    log(`风格参考最多 ${INC_STYLE_REF_LIMIT} 张`, 'err');
     return;
   }
+  $('btn-inc-style-figma').disabled = true;
   try {
-    state.incremental.styleBase64 = await fileToBase64(file);
-    state.incremental.styleName = file.name;
-    renderIncrementStyle();
-    saveTaskState();
-    log('已设置增量风格参考图：' + file.name, 'ok');
+    const res = await callPlugin('export-reference');
+    const items = Array.isArray(res.items) ? res.items : [{ name: res.name, base64: res.base64 }];
+    const added = addIncrementStyleRefs(items);
+    if (added) {
+      log(`已从 Figma 添加 ${added} 张参考图（${state.incremental.styleRefs.length}/${INC_STYLE_REF_LIMIT}）` +
+        (items.length > added ? `，超出上限的 ${items.length - added} 张未添加` : ''), 'ok');
+    }
   } catch (e) {
-    log('读取风格参考图失败：' + e.message, 'err');
+    log('取 Figma 参考图失败：' + e.message, 'err');
+  } finally {
+    $('btn-inc-style-figma').disabled = incrementStyleList().length >= INC_STYLE_REF_LIMIT;
   }
 };
+$('inc-style-list').onclick = event => {
+  const id = event.target.dataset && event.target.dataset.incRefDel;
+  if (!id) return;
+  const refs = incrementStyleList();
+  const index = refs.findIndex(ref => ref.id === id);
+  if (index < 0) return;
+  refs.splice(index, 1);
+  renderIncrementStyle();
+  saveTaskState();
+};
 $('btn-inc-style-clear').onclick = () => {
-  state.incremental.styleBase64 = null;
-  state.incremental.styleName = '';
+  state.incremental.styleRefs = [];
   renderIncrementStyle();
   saveTaskState();
 };
@@ -6706,7 +6777,18 @@ async function restoreTaskState() {
     state.layerSplits = Array.isArray(task.layerSplits) ? task.layerSplits : [];
     state.incremental = task.incremental && Array.isArray(task.incremental.patches)
       ? task.incremental
-      : { baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0, baseBase64: null, origin: null, states: [], patches: [], styleBase64: null, styleName: '', controlRefBase64: null, controlRefName: '' };
+      : { baseNodeId: null, baseName: '', baseWidth: 0, baseHeight: 0, baseBase64: null, origin: null, states: [], patches: [], styleRefs: [], controlRefBase64: null, controlRefName: '' };
+    // 兼容旧任务：单个 styleBase64 迁移为多参考列表
+    if (!Array.isArray(state.incremental.styleRefs)) state.incremental.styleRefs = [];
+    if (state.incremental.styleBase64) {
+      state.incremental.styleRefs.push({
+        id: 'legacy-' + Date.now().toString(36),
+        name: state.incremental.styleName || '旧风格参考',
+        base64: state.incremental.styleBase64
+      });
+      state.incremental.styleBase64 = null;
+      state.incremental.styleName = '';
+    }
     state.loadedFromSlim = usedSlimFallback && !state.assets.length;
     state.slimWarned = false;
     state.maskBase64 = task.maskBase64 || null;
